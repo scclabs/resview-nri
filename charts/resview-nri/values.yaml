@@ -1,0 +1,33 @@
+image:
+  repository: ghcr.io/scclabs/resview-nri
+  tag: ""
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+
+# Path on the host where containerd serves its NRI socket.
+nriSocketPath: /var/run/nri/nri.sock
+
+# Host directory where the static binary is installed for the detached FUSE server.
+optDir: /opt/resview-nri
+
+# Host runtime directory holding the shared FUSE mount, static sysfs views, and state JSONs.
+runtimeRoot: /run/resview-nri
+
+pluginName: resview-nri
+pluginIdx: "05"
+
+priorityClassName: system-node-critical
+
+nodeSelector: {}
+tolerations:
+  - operator: Exists
+affinity: {}
+
+resources:
+  requests:
+    cpu: 10m
+    memory: 16Mi
+  limits:
+    cpu: 200m
+    memory: 128Mi
