@@ -73,7 +73,8 @@ func TestPluginCreateUpdateAndRemove(t *testing.T) {
 		Name:      "devbox",
 		Namespace: "default",
 		Annotations: map[string]string{
-			AnnotationEnablePrefix + "devbox": "true",
+			AnnotationEnablePrefix + "devbox":           "true",
+			AnnotationSingleProcessOOMPrefix + "devbox": "true",
 		},
 	}
 	ctr := &api.Container{
@@ -101,6 +102,9 @@ func TestPluginCreateUpdateAndRemove(t *testing.T) {
 	}
 	if adj.Hooks == nil || len(adj.Hooks.CreateContainer) != 1 {
 		t.Fatalf("expected 1 OCI CreateContainer hook, got %+v", adj.Hooks)
+	}
+	if got := adj.GetLinux().GetResources().GetUnified()["memory.oom.group"]; got != "0" {
+		t.Fatalf("expected memory.oom.group=0 when single-process-oom is enabled, got %q", got)
 	}
 	hook := adj.Hooks.CreateContainer[0]
 	if !strings.HasSuffix(hook.Path, "resview-nri") || len(hook.Args) < 4 || hook.Args[1] != "--oci-hook" {

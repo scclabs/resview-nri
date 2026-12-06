@@ -38,6 +38,12 @@ const (
 	//   resview.nri.scclabs.dev/enable.<container>: "true"
 	AnnotationEnablePrefix = "resview.nri.scclabs.dev/enable."
 
+	// AnnotationSingleProcessOOMPrefix is the Pod annotation prefix that sets
+	// cgroup v2 memory.oom.group=0 on the container so an OOMing child process
+	// is killed individually instead of terminating PID 1 and the whole DevBox:
+	//   resview.nri.scclabs.dev/single-process-oom.<container>: "true"
+	AnnotationSingleProcessOOMPrefix = "resview.nri.scclabs.dev/single-process-oom."
+
 	// DefaultHostOptDir is where the static binary is installed for detached FUSE.
 	DefaultHostOptDir = "/opt/resview-nri"
 	// DefaultRuntimeRoot holds the shared FUSE mount, per-Pod static sysfs views, and Pod state JSONs.
@@ -122,8 +128,20 @@ func (p *Plugin) Synchronize(_ context.Context, pods []*api.PodSandbox, _ []*api
 // for /proc/{meminfo,cpuinfo,stat,uptime,swaps,diskstats,partitions} and
 // /sys/{devices/system/cpu,devices/system/node,block}.
 func (p *Plugin) CreateContainer(_ context.Context, pod *api.PodSandbox, ctr *api.Container) (*api.ContainerAdjustment, []*api.ContainerUpdate, error) {
-	if !isEnabled(pod, ctr) {
+	enableView := isEnabled(pod, ctr)
+	singleOOM := isSingleProcessOOM(pod, ctr)
+	if !enableView && !singleOOM {
 		return nil, nil, nil
+	}
+
+	adjust := &api.ContainerAdjustment{}
+	if singleOOM {
+		adjust.AddLinuxUnified("memory.oom.group", "0")
+	}
+	if !enableView {
+		p.logf("Configured single-process OOM (memory.oom.group=0) pod=%s/%s container=%s",
+			pod.GetNamespace(), pod.GetName(), ctr.GetName())
+		return adjust, nil, nil
 	}
 
 	numCPUs := containerCPULimit(ctr)
@@ -169,7 +187,6 @@ func (p *Plugin) CreateContainer(_ context.Context, pod *api.PodSandbox, ctr *ap
 		return nil, nil, fmt.Errorf("persist pod state for %s/%s: %w", pod.GetNamespace(), pod.GetName(), err)
 	}
 
-	adjust := &api.ContainerAdjustment{}
 	hookBin := p.hookPath()
 	adjust.AddHooks(&api.Hooks{
 		CreateContainer: []*api.Hook{
@@ -185,8 +202,8 @@ func (p *Plugin) CreateContainer(_ context.Context, pod *api.PodSandbox, ctr *ap
 		},
 	})
 
-	p.logf("Configured resource view hook pod=%s/%s container=%s cpus=%d blockDevs=%d",
-		pod.GetNamespace(), pod.GetName(), ctr.GetName(), numCPUs, len(blockDevs))
+	p.logf("Configured resource view hook pod=%s/%s container=%s cpus=%d blockDevs=%d singleProcessOOM=%v",
+		pod.GetNamespace(), pod.GetName(), ctr.GetName(), numCPUs, len(blockDevs), singleOOM)
 	return adjust, nil, nil
 }
 
@@ -233,6 +250,14 @@ func (p *Plugin) RemovePodSandbox(_ context.Context, pod *api.PodSandbox) error 
 }
 
 func isEnabled(pod *api.PodSandbox, ctr *api.Container) bool {
+	return hasAnnotationTrue(pod, ctr, AnnotationEnablePrefix)
+}
+
+func isSingleProcessOOM(pod *api.PodSandbox, ctr *api.Container) bool {
+	return hasAnnotationTrue(pod, ctr, AnnotationSingleProcessOOMPrefix)
+}
+
+func hasAnnotationTrue(pod *api.PodSandbox, ctr *api.Container, prefix string) bool {
 	if pod == nil || ctr == nil {
 		return false
 	}
@@ -240,7 +265,7 @@ func isEnabled(pod *api.PodSandbox, ctr *api.Container) bool {
 	if len(ann) == 0 {
 		return false
 	}
-	return strings.EqualFold(strings.TrimSpace(ann[AnnotationEnablePrefix+ctr.GetName()]), "true")
+	return strings.EqualFold(strings.TrimSpace(ann[prefix+ctr.GetName()]), "true")
 }
 
 func podKey(pod *api.PodSandbox) string {
