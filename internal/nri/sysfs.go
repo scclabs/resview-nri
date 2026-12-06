@@ -237,13 +237,14 @@ func WriteSysBlock(dir string, devices []fusefs.BlockDevice) error {
 			sectorSize = 512
 		}
 		files := map[string]string{
-			filepath.Join(dir, dev.Name, "dev"):                fmt.Sprintf("%d:%d\n", dev.Major, dev.Minor),
-			filepath.Join(dir, dev.Name, "size"):               fmt.Sprintf("%d\n", dev.Sectors),
-			filepath.Join(dir, dev.Name, "removable"):          "0\n",
-			filepath.Join(dir, dev.Name, "ro"):                 "0\n",
-			filepath.Join(qDir, "hw_sector_size"):              fmt.Sprintf("%d\n", sectorSize),
-			filepath.Join(qDir, "logical_block_size"):          fmt.Sprintf("%d\n", sectorSize),
-			filepath.Join(qDir, "physical_block_size"):         fmt.Sprintf("%d\n", sectorSize),
+			filepath.Join(dir, dev.Name, "dev"):        fmt.Sprintf("%d:%d\n", dev.Major, dev.Minor),
+			filepath.Join(dir, dev.Name, "size"):       fmt.Sprintf("%d\n", dev.Sectors),
+			filepath.Join(dir, dev.Name, "stat"):       "0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n",
+			filepath.Join(dir, dev.Name, "removable"):  "0\n",
+			filepath.Join(dir, dev.Name, "ro"):         "0\n",
+			filepath.Join(qDir, "hw_sector_size"):      fmt.Sprintf("%d\n", sectorSize),
+			filepath.Join(qDir, "logical_block_size"):  fmt.Sprintf("%d\n", sectorSize),
+			filepath.Join(qDir, "physical_block_size"): fmt.Sprintf("%d\n", sectorSize),
 		}
 		for p, content := range files {
 			if err := writeTextFile(p, content); err != nil {

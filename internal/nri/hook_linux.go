@@ -103,6 +103,29 @@ func RunOCIHook(stdin io.Reader, runtimeRoot, podKey string) error {
 		// source mount is already read-only FUSE with stricter flags.
 		_ = unix.Mount("", dstPath, "", roFlags, "")
 	}
+
+	// Bind dynamic FUSE /sys/block/<vdev>/stat files for each Pod-owned block
+	// device so modern sysstat `iostat` (>= 12.x) sees live Cgroup v2 IO counters.
+	sysBlockPodDir := filepath.Join(podDir, "sys-block")
+	if entries, readErr := os.ReadDir(sysBlockPodDir); readErr == nil {
+		for _, e := range entries {
+			if !e.IsDir() {
+				continue
+			}
+			srcStat := filepath.Join(fuseDir, "blockstat-"+e.Name())
+			if _, statErr := os.Stat(srcStat); statErr != nil {
+				continue
+			}
+			dstStat := filepath.Join(rootfs, "sys/block", e.Name(), "stat")
+			if _, statErr := os.Stat(dstStat); statErr != nil {
+				continue
+			}
+			if err := unix.Mount(srcStat, dstStat, "", unix.MS_BIND, ""); err != nil {
+				return fmt.Errorf("bind mount %s -> %s: %w", srcStat, dstStat, err)
+			}
+			_ = unix.Mount("", dstStat, "", roFlags, "")
+		}
+	}
 	return nil
 }
 

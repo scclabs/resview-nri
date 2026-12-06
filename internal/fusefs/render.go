@@ -445,23 +445,31 @@ func RenderUptime(uptimeSec float64, numCPUs int, usageUsec int64) []byte {
 func RenderDiskstats(devices []BlockDevice, ioStat map[string]IOStatEntry, hostDiskstats map[string]HostDiskstat) []byte {
 	var buf bytes.Buffer
 	for _, dev := range devices {
-		key := fmt.Sprintf("%d:%d", dev.Major, dev.Minor)
-		st := ioStat[key]
-		rdSectors := st.RBytes / 512
-		wrSectors := st.WBytes / 512
-		dcSectors := st.DBytes / 512
-
-		var timing HostDiskstat
-		if dev.Exclusive && (st.RIos > 0 || st.WIos > 0) {
-			timing = hostDiskstats[key]
-		}
-		fmt.Fprintf(&buf, "%4d %7d %s %d 0 %d %d %d 0 %d %d %d %d %d %d 0 %d 0 0 0\n",
+		fmt.Fprintf(&buf, "%4d %7d %s %s",
 			dev.Major, dev.Minor, dev.Name,
-			st.RIos, rdSectors, timing.RdTicks,
-			st.WIos, wrSectors, timing.WrTicks,
-			timing.IOsInProgress, timing.TotTicks, timing.RqTicks,
-			st.DIos, dcSectors,
+			RenderBlockStatLine(dev, ioStat, hostDiskstats),
 		)
 	}
 	return buf.Bytes()
+}
+
+// RenderBlockStatLine formats the 17-field /sys/block/<dev>/stat line read by
+// modern sysstat `iostat` (>= 12.x) for a single Pod-owned block device.
+func RenderBlockStatLine(dev BlockDevice, ioStat map[string]IOStatEntry, hostDiskstats map[string]HostDiskstat) []byte {
+	key := fmt.Sprintf("%d:%d", dev.Major, dev.Minor)
+	st := ioStat[key]
+	rdSectors := st.RBytes / 512
+	wrSectors := st.WBytes / 512
+	dcSectors := st.DBytes / 512
+
+	var timing HostDiskstat
+	if dev.Exclusive && (st.RIos > 0 || st.WIos > 0) {
+		timing = hostDiskstats[key]
+	}
+	return fmt.Appendf(nil, "%d 0 %d %d %d 0 %d %d %d %d %d %d 0 %d 0 0 0\n",
+		st.RIos, rdSectors, timing.RdTicks,
+		st.WIos, wrSectors, timing.WrTicks,
+		timing.IOsInProgress, timing.TotTicks, timing.RqTicks,
+		st.DIos, dcSectors,
+	)
 }

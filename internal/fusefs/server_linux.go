@@ -64,12 +64,14 @@ const (
 
 	fuseOpenDirectIO = 1 << 0
 
-	nodeRoot      uint64 = 1
-	nodeMeminfo   uint64 = 2
-	nodeCPUInfo   uint64 = 3
-	nodeStat      uint64 = 4
-	nodeUptime    uint64 = 5
-	nodeDiskstats uint64 = 6
+	nodeRoot          uint64 = 1
+	nodeMeminfo       uint64 = 2
+	nodeCPUInfo       uint64 = 3
+	nodeStat          uint64 = 4
+	nodeUptime        uint64 = 5
+	nodeDiskstats     uint64 = 6
+	nodeBlockStatBase uint64 = 100 // 100..125 -> blockstat-vda .. blockstat-vdz
+	maxVirtualDisks          = 26
 )
 
 type virtualFile struct {
@@ -77,13 +79,22 @@ type virtualFile struct {
 	name   string
 }
 
-var virtualFiles = []virtualFile{
-	{nodeID: nodeMeminfo, name: "meminfo"},
-	{nodeID: nodeCPUInfo, name: "cpuinfo"},
-	{nodeID: nodeStat, name: "stat"},
-	{nodeID: nodeUptime, name: "uptime"},
-	{nodeID: nodeDiskstats, name: "diskstats"},
-}
+var virtualFiles = func() []virtualFile {
+	files := []virtualFile{
+		{nodeID: nodeMeminfo, name: "meminfo"},
+		{nodeID: nodeCPUInfo, name: "cpuinfo"},
+		{nodeID: nodeStat, name: "stat"},
+		{nodeID: nodeUptime, name: "uptime"},
+		{nodeID: nodeDiskstats, name: "diskstats"},
+	}
+	for i := range maxVirtualDisks {
+		files = append(files, virtualFile{
+			nodeID: nodeBlockStatBase + uint64(i),
+			name:   fmt.Sprintf("blockstat-vd%c", 'a'+i),
+		})
+	}
+	return files
+}()
 
 type fuseInHeader struct {
 	Len     uint32
@@ -432,6 +443,9 @@ func listenHandoff(sockPath string) (*net.UnixListener, error) {
 	if err != nil {
 		return nil, fmt.Errorf("listen %s: %w", sockPath, err)
 	}
+	// Prevent an exiting old server's ln.Close() from unlinking the new
+	// server's freshly bound handoff.sock after a live fd takeover.
+	ln.SetUnlinkOnClose(false)
 	_ = os.Chmod(sockPath, 0o600)
 	return ln, nil
 }
@@ -804,6 +818,18 @@ func (s *Server) renderNodeForPID(nodeID uint64, pid uint32) []byte {
 		return RenderDiskstats(podState.BlockDevices, ParseIOStat(ioRaw), ParseHostDiskstats(hostRaw))
 
 	default:
+		if nodeID >= nodeBlockStatBase && nodeID < nodeBlockStatBase+maxVirtualDisks {
+			idx := int(nodeID - nodeBlockStatBase)
+			if !hasState || idx >= len(podState.BlockDevices) {
+				return []byte("0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n")
+			}
+			ioRaw, _ := os.ReadFile(filepath.Join(statsCg, "io.stat"))
+			if len(ioRaw) == 0 && ctrCg != "" && ctrCg != statsCg {
+				ioRaw, _ = os.ReadFile(filepath.Join(ctrCg, "io.stat"))
+			}
+			hostRaw, _ := os.ReadFile("/proc/diskstats")
+			return RenderBlockStatLine(podState.BlockDevices[idx], ParseIOStat(ioRaw), ParseHostDiskstats(hostRaw))
+		}
 		return nil
 	}
 }
