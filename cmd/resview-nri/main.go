@@ -64,6 +64,7 @@ func main() {
 func run(args []string) int {
 	fs := flag.NewFlagSet("resview-nri", flag.ContinueOnError)
 	var (
+		ociHook     bool
 		serveFuse   bool
 		takeover    bool
 		healthCheck bool
@@ -74,7 +75,9 @@ func run(args []string) int {
 		pluginIdx   string
 		optDir      string
 		runtimeRoot string
+		podKey      string
 	)
+	fs.BoolVar(&ociHook, "oci-hook", false, "Run as OCI CreateContainer hook (invoked by runc).")
 	fs.BoolVar(&serveFuse, "serve-fuse", false, "Run detached host-scoped FUSE server for /proc virtualization.")
 	fs.BoolVar(&takeover, "takeover", false, "Take over an existing /dev/fuse fd via SCM_RIGHTS (--serve-fuse mode).")
 	fs.BoolVar(&healthCheck, "health-check", false, "Check daemon and FUSE readiness and exit 0 when healthy.")
@@ -85,6 +88,7 @@ func run(args []string) int {
 	fs.StringVar(&pluginIdx, "plugin-idx", defaultPluginIdx, "NRI plugin index (two digits, before 10-overlay-nri).")
 	fs.StringVar(&optDir, "opt-dir", nri.DefaultHostOptDir, "Host directory where static resview-nri binary is installed.")
 	fs.StringVar(&runtimeRoot, "runtime-root", nri.DefaultRuntimeRoot, "Host runtime directory for FUSE mount, static sysfs views, and state.")
+	fs.StringVar(&podKey, "pod-key", "", "Per-Pod key (--oci-hook mode).")
 
 	if err := fs.Parse(args); err != nil {
 		return 2
@@ -95,6 +99,13 @@ func run(args []string) int {
 	}
 	if healthCheck {
 		return runHealthCheck(socketPath, readyFile, runtimeRoot)
+	}
+	if ociHook {
+		if err := nri.RunOCIHook(os.Stdin, runtimeRoot, podKey); err != nil {
+			_, _ = fmt.Fprintf(os.Stderr, "resview-nri --oci-hook: %v\n", err)
+			return 1
+		}
+		return 0
 	}
 	if serveFuse {
 		log.SetFlags(log.LstdFlags | log.LUTC)
@@ -158,6 +169,7 @@ func runDaemon(socketPath, readyFile, pluginName, pluginIdx, optDir, runtimeRoot
 
 	p := &nri.Plugin{
 		RuntimeRoot: runtimeRoot,
+		HookPath:    hostBin,
 		HostSysCPU:  hostSysCPU,
 		Logf:        log.Printf,
 	}

@@ -47,8 +47,16 @@ const (
 // Plugin implements the containerd NRI callbacks for 05-resview-nri.
 type Plugin struct {
 	RuntimeRoot string
+	HookPath    string
 	HostSysCPU  string
 	Logf        func(string, ...any)
+}
+
+func (p *Plugin) hookPath() string {
+	if p.HookPath != "" {
+		return p.HookPath
+	}
+	return filepath.Join(DefaultHostOptDir, "bin", "resview-nri")
 }
 
 func (p *Plugin) runtimeRoot() string {
@@ -161,32 +169,23 @@ func (p *Plugin) CreateContainer(_ context.Context, pod *api.PodSandbox, ctr *ap
 		return nil, nil, fmt.Errorf("persist pod state for %s/%s: %w", pod.GetNamespace(), pod.GetName(), err)
 	}
 
-	fuseDir := filepath.Join(p.runtimeRoot(), "fuse")
 	adjust := &api.ContainerAdjustment{}
-	roBind := func(src, dst string) {
-		adjust.AddMount(&api.Mount{
-			Destination: dst,
-			Type:        "bind",
-			Source:      src,
-			Options:     []string{"bind", "ro", "nosuid", "nodev", "noexec"},
-		})
-	}
+	hookBin := p.hookPath()
+	adjust.AddHooks(&api.Hooks{
+		CreateContainer: []*api.Hook{
+			{
+				Path: hookBin,
+				Args: []string{
+					hookBin,
+					"--oci-hook",
+					"--runtime-root=" + p.runtimeRoot(),
+					"--pod-key=" + key,
+				},
+			},
+		},
+	})
 
-	// Dynamic Cgroup v2 FUSE virtual files (5 read-only single files).
-	roBind(filepath.Join(fuseDir, "meminfo"), "/proc/meminfo")
-	roBind(filepath.Join(fuseDir, "cpuinfo"), "/proc/cpuinfo")
-	roBind(filepath.Join(fuseDir, "stat"), "/proc/stat")
-	roBind(filepath.Join(fuseDir, "uptime"), "/proc/uptime")
-	roBind(filepath.Join(fuseDir, "diskstats"), "/proc/diskstats")
-
-	// Static per-Pod views (zero FUSE overhead, immune to daemon restarts).
-	roBind(swapsFile, "/proc/swaps")
-	roBind(partitionsFile, "/proc/partitions")
-	roBind(sysCPUDir, "/sys/devices/system/cpu")
-	roBind(sysNodeDir, "/sys/devices/system/node")
-	roBind(sysBlockDir, "/sys/block")
-
-	p.logf("Configured resource view pod=%s/%s container=%s cpus=%d blockDevs=%d",
+	p.logf("Configured resource view hook pod=%s/%s container=%s cpus=%d blockDevs=%d",
 		pod.GetNamespace(), pod.GetName(), ctr.GetName(), numCPUs, len(blockDevs))
 	return adjust, nil, nil
 }

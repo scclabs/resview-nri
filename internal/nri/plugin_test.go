@@ -99,27 +99,12 @@ func TestPluginCreateUpdateAndRemove(t *testing.T) {
 	if err != nil || adj == nil {
 		t.Fatalf("CreateContainer failed: adj=%v err=%v", adj, err)
 	}
-	wantDests := map[string]bool{
-		"/proc/meminfo":           false,
-		"/proc/cpuinfo":           false,
-		"/proc/stat":              false,
-		"/proc/uptime":            false,
-		"/proc/diskstats":         false,
-		"/proc/swaps":             false,
-		"/proc/partitions":        false,
-		"/sys/devices/system/cpu": false,
-		"/sys/devices/system/node": false,
-		"/sys/block":              false,
+	if adj.Hooks == nil || len(adj.Hooks.CreateContainer) != 1 {
+		t.Fatalf("expected 1 OCI CreateContainer hook, got %+v", adj.Hooks)
 	}
-	for _, m := range adj.Mounts {
-		if _, ok := wantDests[m.Destination]; ok {
-			wantDests[m.Destination] = true
-		}
-	}
-	for dst, seen := range wantDests {
-		if !seen {
-			t.Errorf("missing expected mount %s", dst)
-		}
+	hook := adj.Hooks.CreateContainer[0]
+	if !strings.HasSuffix(hook.Path, "resview-nri") || len(hook.Args) < 4 || hook.Args[1] != "--oci-hook" {
+		t.Fatalf("unexpected OCI hook: %+v", hook)
 	}
 
 	// Verify state file persisted.
