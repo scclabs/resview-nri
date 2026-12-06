@@ -50,15 +50,25 @@ spec:
             readOnlyRootFilesystem: true
           livenessProbe:
             exec:
-              command: ["/resview-nri", "--health-check", "--socket-path={{ .Values.nriSocketPath }}", "--runtime-root={{ .Values.runtimeRoot }}"]
+              command:
+                - /resview-nri
+                - --health-check
+                - --socket-path={{ .Values.nriSocketPath }}
+                - --runtime-root={{ .Values.runtimeRoot }}
             initialDelaySeconds: 5
             periodSeconds: 15
+            timeoutSeconds: 3
             failureThreshold: 3
           readinessProbe:
             exec:
-              command: ["/resview-nri", "--health-check", "--socket-path={{ .Values.nriSocketPath }}", "--runtime-root={{ .Values.runtimeRoot }}"]
+              command:
+                - /resview-nri
+                - --health-check
+                - --socket-path={{ .Values.nriSocketPath }}
+                - --runtime-root={{ .Values.runtimeRoot }}
             initialDelaySeconds: 2
             periodSeconds: 10
+            timeoutSeconds: 3
             failureThreshold: 3
           volumeMounts:
             - name: nri-socket
