@@ -19,6 +19,7 @@ limitations under the License.
 package fusefs
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -72,29 +73,67 @@ const (
 	nodeDiskstats     uint64 = 6
 	nodeBlockStatBase uint64 = 100 // 100..125 -> blockstat-vda .. blockstat-vdz
 	maxVirtualDisks          = 26
+
+	maxFuseIOSize    = 131072
+	maxOpenHandles   = 8192
+	maxHandlesPerPID = 512
+
+	hostMeminfoTTL = 5 * time.Second
+	hostCPUInfoTTL = 10 * time.Second
 )
 
 type virtualFile struct {
 	nodeID uint64
 	name   string
+	dirent []byte
 }
 
-var virtualFiles = func() []virtualFile {
-	files := []virtualFile{
-		{nodeID: nodeMeminfo, name: "meminfo"},
-		{nodeID: nodeCPUInfo, name: "cpuinfo"},
-		{nodeID: nodeStat, name: "stat"},
-		{nodeID: nodeUptime, name: "uptime"},
-		{nodeID: nodeDiskstats, name: "diskstats"},
-	}
+var (
+	virtualFiles      []virtualFile
+	virtualFileByName map[string]uint64
+	readdirItems      []virtualFile
+)
+
+func init() {
+	virtualFiles = make([]virtualFile, 0, 5+maxVirtualDisks)
+	virtualFiles = append(virtualFiles,
+		virtualFile{nodeID: nodeMeminfo, name: "meminfo"},
+		virtualFile{nodeID: nodeCPUInfo, name: "cpuinfo"},
+		virtualFile{nodeID: nodeStat, name: "stat"},
+		virtualFile{nodeID: nodeUptime, name: "uptime"},
+		virtualFile{nodeID: nodeDiskstats, name: "diskstats"},
+	)
 	for i := range maxVirtualDisks {
-		files = append(files, virtualFile{
+		virtualFiles = append(virtualFiles, virtualFile{
 			nodeID: nodeBlockStatBase + uint64(i),
 			name:   fmt.Sprintf("blockstat-vd%c", 'a'+i),
 		})
 	}
-	return files
-}()
+	virtualFileByName = make(map[string]uint64, len(virtualFiles))
+	for _, vf := range virtualFiles {
+		virtualFileByName[vf.name] = vf.nodeID
+	}
+
+	readdirItems = make([]virtualFile, 0, 2+len(virtualFiles))
+	readdirItems = append(readdirItems,
+		virtualFile{nodeID: nodeRoot, name: ".", dirent: encodeDirent(nodeRoot, 1, ".", unix.DT_DIR)},
+		virtualFile{nodeID: nodeRoot, name: "..", dirent: encodeDirent(nodeRoot, 2, "..", unix.DT_DIR)},
+	)
+	for idx, vf := range virtualFiles {
+		readdirItems = append(readdirItems, virtualFile{
+			nodeID: vf.nodeID,
+			name:   vf.name,
+			dirent: encodeDirent(vf.nodeID, uint64(idx+3), vf.name, unix.DT_REG),
+		})
+	}
+}
+
+func isValidVirtualFileNode(nodeID uint64) bool {
+	if nodeID >= nodeMeminfo && nodeID <= nodeDiskstats {
+		return true
+	}
+	return nodeID >= nodeBlockStatBase && nodeID < nodeBlockStatBase+maxVirtualDisks
+}
 
 type fuseInHeader struct {
 	Len     uint32
@@ -207,12 +246,16 @@ type fuseStatfsOut struct {
 }
 
 type openHandle struct {
-	nodeID uint64
-	data   []byte
+	nodeID   uint64
+	pid      uint32
+	size     uint64
+	eofKnown bool
+	data     []byte
 }
 
-// Server serves the read-only 5-file /proc virtualization FUSE mount and
-// supports zero-downtime SCM_RIGHTS /dev/fuse handoff across DaemonSet upgrades.
+// Server serves the read-only /proc and /sys/block/<dev>/stat virtualization
+// FUSE mount and supports zero-downtime SCM_RIGHTS /dev/fuse handoff across
+// DaemonSet upgrades.
 type Server struct {
 	MountPoint  string
 	StateDir    string
@@ -229,9 +272,19 @@ type Server struct {
 	loopDone  chan struct{}
 	stopOnce  sync.Once
 
-	fhSeq   atomic.Uint64
-	mu      sync.Mutex
-	handles map[uint64]*openHandle
+	fhSeq      atomic.Uint64
+	mu         sync.Mutex
+	handles    map[uint64]*openHandle
+	pidHandles map[uint32]int
+
+	// Host template caches (single serveLoop goroutine; guarded by cacheMu for test safety).
+	cacheMu      sync.Mutex
+	memTmpl      *MeminfoTemplate
+	memTmplAt    time.Time
+	rawCPUInfo   []byte
+	cpuInfoAt    time.Time
+	cpuInfoByNum map[int][]byte
+	scratchRead  [8192]byte
 }
 
 // EnsureFuseDaemon makes sure a host-detached --serve-fuse process is serving
@@ -257,10 +310,11 @@ func EnsureFuseDaemon(selfBin, runtimeRoot, version string, logf func(string, ..
 	}
 
 	logPath := filepath.Join(runtimeRoot, "fused.log")
-	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	logFD, err := unix.Open(logPath, unix.O_CREAT|unix.O_WRONLY|unix.O_APPEND|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o600)
 	if err != nil {
 		return fmt.Errorf("open fused log %s: %w", logPath, err)
 	}
+	logFile := os.NewFile(uintptr(logFD), logPath)
 	defer func() { _ = logFile.Close() }()
 
 	args := []string{
@@ -344,23 +398,25 @@ func RunDetachedFuse(runtimeRoot, version string, takeover bool, logf func(strin
 	if err := os.MkdirAll(fuseDir, 0o755); err != nil {
 		return fmt.Errorf("mkdir fuse dir %s: %w", fuseDir, err)
 	}
-	if err := os.MkdirAll(stateDir, 0o755); err != nil {
+	if err := os.MkdirAll(stateDir, 0o700); err != nil {
 		return fmt.Errorf("mkdir state dir %s: %w", stateDir, err)
 	}
 
 	srv := &Server{
-		MountPoint:  fuseDir,
-		StateDir:    stateDir,
-		HandoffSock: handoffSock,
-		CgroupRoot:  "/sys/fs/cgroup",
-		Version:     version,
-		Logf:        logf,
-		store:       NewStateStore(stateDir),
-		fuseFD:      -1,
-		stopPipeR:   -1,
-		stopPipeW:   -1,
-		loopDone:    make(chan struct{}),
-		handles:     make(map[uint64]*openHandle),
+		MountPoint:   fuseDir,
+		StateDir:     stateDir,
+		HandoffSock:  handoffSock,
+		CgroupRoot:   "/sys/fs/cgroup",
+		Version:      version,
+		Logf:         logf,
+		store:        NewStateStore(stateDir),
+		fuseFD:       -1,
+		stopPipeR:    -1,
+		stopPipeW:    -1,
+		loopDone:     make(chan struct{}),
+		handles:      make(map[uint64]*openHandle),
+		pidHandles:   make(map[uint32]int),
+		cpuInfoByNum: make(map[int][]byte),
 	}
 
 	var (
@@ -438,8 +494,10 @@ func mountFreshFuse(mountPoint string) (int, error) {
 
 func listenHandoff(sockPath string) (*net.UnixListener, error) {
 	_ = os.Remove(sockPath)
+	oldMask := syscall.Umask(0o177)
 	addr := &net.UnixAddr{Name: sockPath, Net: "unix"}
 	ln, err := net.ListenUnix("unix", addr)
+	syscall.Umask(oldMask)
 	if err != nil {
 		return nil, fmt.Errorf("listen %s: %w", sockPath, err)
 	}
@@ -488,9 +546,28 @@ func requestFDFromOldServer(sockPath string) (int, error) {
 	return -1, errors.New("no fuse fd received in SCM_RIGHTS")
 }
 
+func verifyPeerUID(uconn *net.UnixConn, expectedUID uint32) bool {
+	raw, err := uconn.SyscallConn()
+	if err != nil {
+		return false
+	}
+	var allowed bool
+	_ = raw.Control(func(fd uintptr) {
+		ucred, err := unix.GetsockoptUcred(int(fd), unix.SOL_SOCKET, unix.SO_PEERCRED)
+		if err == nil && (ucred.Uid == 0 || ucred.Uid == expectedUID) {
+			allowed = true
+		}
+	})
+	return allowed
+}
+
 func (s *Server) handleHandoffConn(conn net.Conn) bool {
 	defer func() { _ = conn.Close() }()
 	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	uconn, ok := conn.(*net.UnixConn)
+	if !ok || !verifyPeerUID(uconn, uint32(os.Getuid())) {
+		return false
+	}
 	buf := make([]byte, 64)
 	n, err := conn.Read(buf)
 	if err != nil || n == 0 {
@@ -502,17 +579,15 @@ func (s *Server) handleHandoffConn(conn net.Conn) bool {
 		_, _ = fmt.Fprintf(conn, "PONG %s\n", s.Version)
 		return false
 	case "TAKEOVER":
-		uconn, ok := conn.(*net.UnixConn)
-		if !ok {
-			return false
-		}
 		// Pause our poll/read loop cleanly BEFORE sending fuseFD so no request
 		// is ever raced between old and new processes.
 		s.stopLoop()
 		rights := unix.UnixRights(s.fuseFD)
 		if _, _, err := uconn.WriteMsgUnix([]byte("OK\n"), rights, nil); err != nil {
 			s.Logf("failed to send fuse fd during takeover: %v", err)
-			return false
+			// Loop is already stopped; exit so DaemonSet can spawn a fresh server
+			// rather than leaving a zombie that still answers PING.
+			return true
 		}
 		ack := make([]byte, 16)
 		_, _ = uconn.Read(ack)
@@ -535,7 +610,7 @@ func (s *Server) stopLoop() {
 func (s *Server) serveLoop() {
 	defer close(s.loopDone)
 	// FUSE buffer: header + 128 KiB payload is ample for read-only proc files.
-	buf := make([]byte, 131072+4096)
+	buf := make([]byte, maxFuseIOSize+4096)
 	pfds := []unix.PollFd{
 		{Fd: int32(s.fuseFD), Events: unix.POLLIN},
 		{Fd: int32(s.stopPipeR), Events: unix.POLLIN},
@@ -592,27 +667,21 @@ func (s *Server) dispatch(pkt []byte) {
 	case fuseOpGetattr:
 		s.handleGetattr(hdr)
 	case fuseOpOpendir:
+		if hdr.NodeID != nodeRoot {
+			s.replyStatus(hdr.Unique, -int32(unix.ENOTDIR))
+			return
+		}
 		s.replyStruct(hdr.Unique, fuseOpenOut{Fh: 0})
 	case fuseOpReaddir:
 		s.handleReaddir(hdr, body)
 	case fuseOpReleasedir, fuseOpFlush, fuseOpAccess, fuseOpDestroy:
 		s.replyStatus(hdr.Unique, 0)
 	case fuseOpOpen:
-		fh := s.fhSeq.Add(1)
-		s.mu.Lock()
-		s.handles[fh] = &openHandle{nodeID: hdr.NodeID}
-		s.mu.Unlock()
-		s.replyStruct(hdr.Unique, fuseOpenOut{Fh: fh, OpenFlags: fuseOpenDirectIO})
+		s.handleOpen(hdr)
 	case fuseOpRead:
 		s.handleRead(hdr, body)
 	case fuseOpRelease:
-		if len(body) >= int(unsafe.Sizeof(fuseReleaseIn{})) {
-			in := *(*fuseReleaseIn)(unsafe.Pointer(&body[0]))
-			s.mu.Lock()
-			delete(s.handles, in.Fh)
-			s.mu.Unlock()
-		}
-		s.replyStatus(hdr.Unique, 0)
+		s.handleRelease(hdr, body)
 	case fuseOpStatfs:
 		s.replyStruct(hdr.Unique, fuseStatfsOut{
 			Bsize:   4096,
@@ -630,7 +699,7 @@ func (s *Server) dispatch(pkt []byte) {
 
 func (s *Server) handleInit(hdr fuseInHeader, body []byte) {
 	minor := uint32(fuseKernelMinorVersion)
-	maxReadahead := uint32(131072)
+	maxReadahead := uint32(maxFuseIOSize)
 	if len(body) >= int(unsafe.Sizeof(fuseInitIn{})) {
 		in := *(*fuseInitIn)(unsafe.Pointer(&body[0]))
 		if in.Minor < minor {
@@ -647,7 +716,7 @@ func (s *Server) handleInit(hdr fuseInHeader, body []byte) {
 		Flags:               0,
 		MaxBackground:       64,
 		CongestionThreshold: 48,
-		MaxWrite:            131072,
+		MaxWrite:            maxFuseIOSize,
 		TimeGran:            1,
 	}
 	s.replyStruct(hdr.Unique, out)
@@ -658,20 +727,21 @@ func (s *Server) handleLookup(hdr fuseInHeader, body []byte) {
 		s.replyStatus(hdr.Unique, -int32(unix.ENOENT))
 		return
 	}
-	name := strings.TrimRight(string(body), "\x00")
-	for _, vf := range virtualFiles {
-		if vf.name == name {
-			s.replyStruct(hdr.Unique, fuseEntryOut{
-				NodeID:     vf.nodeID,
-				Generation: 1,
-				EntryValid: 60,
-				AttrValid:  0,
-				Attr:       fileAttr(vf.nodeID),
-			})
-			return
-		}
+	if nul := bytes.IndexByte(body, 0); nul >= 0 {
+		body = body[:nul]
 	}
-	s.replyStatus(hdr.Unique, -int32(unix.ENOENT))
+	nodeID, ok := virtualFileByName[string(body)]
+	if !ok {
+		s.replyStatus(hdr.Unique, -int32(unix.ENOENT))
+		return
+	}
+	s.replyStruct(hdr.Unique, fuseEntryOut{
+		NodeID:     nodeID,
+		Generation: 1,
+		EntryValid: 60,
+		AttrValid:  0,
+		Attr:       fileAttr(nodeID),
+	})
 }
 
 func (s *Server) handleGetattr(hdr fuseInHeader) {
@@ -679,47 +749,72 @@ func (s *Server) handleGetattr(hdr fuseInHeader) {
 		s.replyStruct(hdr.Unique, fuseAttrOut{AttrValid: 60, Attr: rootAttr()})
 		return
 	}
-	for _, vf := range virtualFiles {
-		if vf.nodeID == hdr.NodeID {
-			s.replyStruct(hdr.Unique, fuseAttrOut{AttrValid: 0, Attr: fileAttr(vf.nodeID)})
-			return
-		}
+	if isValidVirtualFileNode(hdr.NodeID) {
+		s.replyStruct(hdr.Unique, fuseAttrOut{AttrValid: 0, Attr: fileAttr(hdr.NodeID)})
+		return
 	}
 	s.replyStatus(hdr.Unique, -int32(unix.ENOENT))
 }
 
 func (s *Server) handleReaddir(hdr fuseInHeader, body []byte) {
+	if hdr.NodeID != nodeRoot {
+		s.replyStatus(hdr.Unique, -int32(unix.ENOTDIR))
+		return
+	}
 	if len(body) < int(unsafe.Sizeof(fuseReadIn{})) {
 		s.replyStatus(hdr.Unique, -int32(unix.EINVAL))
 		return
 	}
 	in := *(*fuseReadIn)(unsafe.Pointer(&body[0]))
-	type dirItem struct {
-		ino  uint64
-		name string
-		typ  uint32
-	}
-	items := make([]dirItem, 0, 2+len(virtualFiles))
-	items = append(items,
-		dirItem{ino: nodeRoot, name: ".", typ: unix.DT_DIR},
-		dirItem{ino: nodeRoot, name: "..", typ: unix.DT_DIR},
-	)
-	for _, vf := range virtualFiles {
-		items = append(items, dirItem{ino: vf.nodeID, name: vf.name, typ: unix.DT_REG})
-	}
-	var out []byte
-	for idx, it := range items {
+	limit := min(in.Size, uint32(maxFuseIOSize))
+	out := make([]byte, 0, min(int(limit), 2048))
+	for idx := range readdirItems {
 		nextOff := uint64(idx + 1)
 		if in.Offset >= nextOff {
 			continue
 		}
-		entry := encodeDirent(it.ino, nextOff, it.name, it.typ)
-		if uint32(len(out)+len(entry)) > in.Size {
+		dirent := readdirItems[idx].dirent
+		if uint32(len(out)+len(dirent)) > limit {
 			break
 		}
-		out = append(out, entry...)
+		out = append(out, dirent...)
 	}
 	s.replyBytes(hdr.Unique, out)
+}
+
+func (s *Server) handleOpen(hdr fuseInHeader) {
+	if !isValidVirtualFileNode(hdr.NodeID) {
+		s.replyStatus(hdr.Unique, -int32(unix.ENOENT))
+		return
+	}
+	s.mu.Lock()
+	if len(s.handles) >= maxOpenHandles || s.pidHandles[hdr.Pid] >= maxHandlesPerPID {
+		s.mu.Unlock()
+		s.replyStatus(hdr.Unique, -int32(unix.EMFILE))
+		return
+	}
+	fh := s.fhSeq.Add(1)
+	s.handles[fh] = &openHandle{nodeID: hdr.NodeID, pid: hdr.Pid}
+	s.pidHandles[hdr.Pid]++
+	s.mu.Unlock()
+	s.replyStruct(hdr.Unique, fuseOpenOut{Fh: fh, OpenFlags: fuseOpenDirectIO})
+}
+
+func (s *Server) handleRelease(hdr fuseInHeader, body []byte) {
+	if len(body) >= int(unsafe.Sizeof(fuseReleaseIn{})) {
+		in := *(*fuseReleaseIn)(unsafe.Pointer(&body[0]))
+		s.mu.Lock()
+		if h, ok := s.handles[in.Fh]; ok {
+			delete(s.handles, in.Fh)
+			if cnt := s.pidHandles[h.pid] - 1; cnt <= 0 {
+				delete(s.pidHandles, h.pid)
+			} else {
+				s.pidHandles[h.pid] = cnt
+			}
+		}
+		s.mu.Unlock()
+	}
+	s.replyStatus(hdr.Unique, 0)
 }
 
 func (s *Server) handleRead(hdr fuseInHeader, body []byte) {
@@ -731,8 +826,18 @@ func (s *Server) handleRead(hdr fuseInHeader, body []byte) {
 
 	s.mu.Lock()
 	h := s.handles[in.Fh]
+	if h == nil || h.nodeID != hdr.NodeID {
+		s.mu.Unlock()
+		s.replyStatus(hdr.Unique, -int32(unix.EBADF))
+		return
+	}
+	if in.Offset > 0 && h.eofKnown && in.Offset >= h.size {
+		s.mu.Unlock()
+		s.replyBytes(hdr.Unique, nil)
+		return
+	}
 	var data []byte
-	if h != nil && in.Offset > 0 && h.data != nil {
+	if in.Offset > 0 && h.data != nil {
 		data = h.data
 	}
 	s.mu.Unlock()
@@ -740,24 +845,45 @@ func (s *Server) handleRead(hdr fuseInHeader, body []byte) {
 	if data == nil {
 		// Regenerate fresh snapshot on offset == 0 (matches Linux procfs seq_file
 		// so long-running `top` / `iostat 1` / `free -s 1` see live deltas).
-		data = s.renderNodeForPID(hdr.NodeID, hdr.Pid)
-		s.mu.Lock()
-		if cur, ok := s.handles[in.Fh]; ok {
-			cur.data = data
+		var errno int32
+		data, errno = s.renderNodeForPID(hdr.NodeID, hdr.Pid)
+		if errno != 0 {
+			s.replyStatus(hdr.Unique, errno)
+			return
 		}
-		s.mu.Unlock()
 	}
 
-	if in.Offset >= uint64(len(data)) {
+	dataLen := uint64(len(data))
+	reqSize := uint64(min(in.Size, uint32(maxFuseIOSize)))
+	end := min(in.Offset+reqSize, dataLen)
+
+	s.mu.Lock()
+	if cur, ok := s.handles[in.Fh]; ok {
+		cur.size = dataLen
+		cur.eofKnown = true
+		if end >= dataLen {
+			// Release buffered payload immediately once the final chunk is read.
+			cur.data = nil
+		} else {
+			cur.data = data
+		}
+	}
+	s.mu.Unlock()
+
+	if in.Offset >= dataLen {
 		s.replyBytes(hdr.Unique, nil)
 		return
 	}
-	end := min(in.Offset+uint64(in.Size), uint64(len(data)))
 	s.replyBytes(hdr.Unique, data[in.Offset:end])
 }
 
-func (s *Server) renderNodeForPID(nodeID uint64, pid uint32) []byte {
+func (s *Server) renderNodeForPID(nodeID uint64, pid uint32) ([]byte, int32) {
 	ctrCg, podCg, podUID := s.resolveCallerCgroups(pid)
+	if ctrCg == "" {
+		// Fail closed: never expose host /proc/{meminfo,cpuinfo,diskstats} if
+		// caller cgroup cannot be resolved.
+		return nil, -int32(unix.EACCES)
+	}
 	podState, hasState := s.store.Lookup(podUID)
 
 	// Prefer pod-level usage/io cgroup when inside a Kubernetes Pod slice so
@@ -770,102 +896,267 @@ func (s *Server) renderNodeForPID(nodeID uint64, pid uint32) []byte {
 
 	switch nodeID {
 	case nodeMeminfo:
-		hostMem, _ := os.ReadFile("/proc/meminfo")
-		if ctrCg == "" {
-			return hostMem
+		tmpl := s.getMeminfoTemplate()
+		if tmpl == nil {
+			return nil, -int32(unix.EIO)
 		}
-		memMax := minPositive64(readCgroupLimit(ctrCg, "memory.max"), readCgroupLimit(podCg, "memory.max"))
-		memCur := readCgroupLimit(statsCg, "memory.current")
-		memStat := readCgroupKV(statsCg, "memory.stat")
-		swapMax := minPositive64(readCgroupLimit(ctrCg, "memory.swap.max"), readCgroupLimit(podCg, "memory.swap.max"))
-		swapCur := readCgroupLimit(statsCg, "memory.swap.current")
-		return RenderMeminfo(hostMem, memMax, memCur, memStat, swapMax, swapCur)
+		memMax := minPositive64(s.readCgroupLimitFast(ctrCg, "memory.max"), s.readCgroupLimitFast(podCg, "memory.max"))
+		memCur := s.readCgroupLimitFast(statsCg, "memory.current")
+		memStat := s.readCgroupMemStat(statsCg)
+		swapMax := minPositive64(s.readCgroupLimitFast(ctrCg, "memory.swap.max"), s.readCgroupLimitFast(podCg, "memory.swap.max"))
+		swapCur := s.readCgroupLimitFast(statsCg, "memory.swap.current")
+		out := RenderMeminfoFromTemplate(tmpl, memMax, memCur, memStat, swapMax, swapCur)
+		if out == nil {
+			return nil, -int32(unix.EACCES)
+		}
+		return out, 0
 
 	case nodeCPUInfo:
-		hostCPU, _ := os.ReadFile("/proc/cpuinfo")
 		numCPUs := s.effectiveCPUs(ctrCg, podCg, podState, hasState)
-		return RenderCPUInfo(hostCPU, numCPUs)
+		out := s.getRenderedCPUInfo(numCPUs)
+		if out == nil {
+			return nil, -int32(unix.EIO)
+		}
+		return out, 0
 
-	case nodeStat:
+	case nodeStat, nodeUptime:
 		numCPUs := s.effectiveCPUs(ctrCg, podCg, podState, hasState)
-		cpuStat := readCgroupKV(statsCg, "cpu.stat")
+		cpuStat := s.readCgroupCPUStat(statsCg)
 		startNS := cgroupStartTimeNS(ctrCg, podState, hasState)
 		uptimeSec := time.Since(time.Unix(0, startNS)).Seconds()
-		return RenderStat(numCPUs, cpuStat, uptimeSec, startNS/1e9)
-
-	case nodeUptime:
-		numCPUs := s.effectiveCPUs(ctrCg, podCg, podState, hasState)
-		cpuStat := readCgroupKV(statsCg, "cpu.stat")
-		startNS := cgroupStartTimeNS(ctrCg, podState, hasState)
-		uptimeSec := time.Since(time.Unix(0, startNS)).Seconds()
-		return RenderUptime(uptimeSec, numCPUs, cpuStat["usage_usec"])
+		if nodeID == nodeStat {
+			return RenderStatCounters(numCPUs, cpuStat, uptimeSec, startNS/1e9), 0
+		}
+		return RenderUptime(uptimeSec, numCPUs, cpuStat.UsageUsec), 0
 
 	case nodeDiskstats:
-		if !hasState {
-			// Fallback: if a Pod didn't register block devices, return empty
-			// diskstats rather than leaking host physical disks.
-			if podUID != "" {
-				return nil
-			}
-			raw, _ := os.ReadFile("/proc/diskstats")
-			return raw
+		if !hasState || len(podState.BlockDevices) == 0 {
+			// Never leak host physical disks if Pod didn't register block devices.
+			return nil, 0
 		}
-		ioRaw, _ := os.ReadFile(filepath.Join(statsCg, "io.stat"))
-		if len(ioRaw) == 0 && ctrCg != "" && ctrCg != statsCg {
-			ioRaw, _ = os.ReadFile(filepath.Join(ctrCg, "io.stat"))
-		}
-		hostRaw, _ := os.ReadFile("/proc/diskstats")
-		return RenderDiskstats(podState.BlockDevices, ParseIOStat(ioRaw), ParseHostDiskstats(hostRaw))
+		ioRaw, hostRaw := s.readIOAndHostDiskstats(statsCg, ctrCg, podState.BlockDevices)
+		return RenderDiskstatsDirect(podState.BlockDevices, ioRaw, hostRaw), 0
 
 	default:
 		if nodeID >= nodeBlockStatBase && nodeID < nodeBlockStatBase+maxVirtualDisks {
 			idx := int(nodeID - nodeBlockStatBase)
 			if !hasState || idx >= len(podState.BlockDevices) {
-				return []byte("0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n")
+				return []byte("0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n"), 0
 			}
-			ioRaw, _ := os.ReadFile(filepath.Join(statsCg, "io.stat"))
-			if len(ioRaw) == 0 && ctrCg != "" && ctrCg != statsCg {
-				ioRaw, _ = os.ReadFile(filepath.Join(ctrCg, "io.stat"))
-			}
-			hostRaw, _ := os.ReadFile("/proc/diskstats")
-			return RenderBlockStatLine(podState.BlockDevices[idx], ParseIOStat(ioRaw), ParseHostDiskstats(hostRaw))
+			dev := podState.BlockDevices[idx]
+			ioRaw, hostRaw := s.readIOAndHostDiskstats(statsCg, ctrCg, podState.BlockDevices[idx:idx+1])
+			return RenderBlockStatLineDirect(dev, ioRaw, hostRaw), 0
 		}
+		return nil, -int32(unix.ENOENT)
+	}
+}
+
+func (s *Server) getMeminfoTemplate() *MeminfoTemplate {
+	now := time.Now()
+	s.cacheMu.Lock()
+	if s.memTmpl != nil && now.Sub(s.memTmplAt) < hostMeminfoTTL {
+		t := s.memTmpl
+		s.cacheMu.Unlock()
+		return t
+	}
+	s.cacheMu.Unlock()
+
+	raw, err := os.ReadFile("/proc/meminfo")
+	if err != nil {
 		return nil
 	}
+	t := ParseMeminfoTemplate(raw)
+	s.cacheMu.Lock()
+	s.memTmpl = t
+	s.memTmplAt = now
+	s.cacheMu.Unlock()
+	return t
+}
+
+func (s *Server) getRenderedCPUInfo(numCPUs int) []byte {
+	if numCPUs < 1 {
+		numCPUs = 1
+	} else if numCPUs > MaxVirtualCPUs {
+		numCPUs = MaxVirtualCPUs
+	}
+	now := time.Now()
+	s.cacheMu.Lock()
+	if s.rawCPUInfo != nil && now.Sub(s.cpuInfoAt) < hostCPUInfoTTL {
+		if cached, ok := s.cpuInfoByNum[numCPUs]; ok {
+			s.cacheMu.Unlock()
+			return cached
+		}
+		rendered := RenderCPUInfo(s.rawCPUInfo, numCPUs)
+		if rendered != nil {
+			s.cpuInfoByNum[numCPUs] = rendered
+		}
+		s.cacheMu.Unlock()
+		return rendered
+	}
+	s.cacheMu.Unlock()
+
+	raw, err := os.ReadFile("/proc/cpuinfo")
+	if err != nil {
+		return nil
+	}
+	rendered := RenderCPUInfo(raw, numCPUs)
+	s.cacheMu.Lock()
+	s.rawCPUInfo = raw
+	s.cpuInfoAt = now
+	clear(s.cpuInfoByNum)
+	if rendered != nil {
+		s.cpuInfoByNum[numCPUs] = rendered
+	}
+	s.cacheMu.Unlock()
+	return rendered
+}
+
+func (s *Server) readIOAndHostDiskstats(statsCg, ctrCg string, devs []BlockDevice) (ioRaw, hostRaw []byte) {
+	ioRaw = s.readCgroupBytes(statsCg, "io.stat")
+	if len(ioRaw) == 0 && ctrCg != "" && ctrCg != statsCg {
+		ioRaw = s.readCgroupBytes(ctrCg, "io.stat")
+	}
+	for i := range devs {
+		if devs[i].Exclusive {
+			hostRaw, _ = os.ReadFile("/proc/diskstats")
+			break
+		}
+	}
+	return ioRaw, hostRaw
+}
+
+func (s *Server) readSmallFileLocked(filePath string) ([]byte, bool) {
+	fd, err := unix.Open(filePath, unix.O_RDONLY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, false
+	}
+	n, rerr := unix.Read(fd, s.scratchRead[:])
+	_ = unix.Close(fd)
+	if rerr != nil || n < 0 {
+		return nil, false
+	}
+	return s.scratchRead[:n], true
+}
+
+func (s *Server) readCgroupBytes(dir, name string) []byte {
+	if dir == "" {
+		return nil
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, name))
+	if err != nil {
+		return nil
+	}
+	return raw
+}
+
+func (s *Server) readCgroupLimitFast(dir, name string) int64 {
+	if dir == "" {
+		return 0
+	}
+	s.cacheMu.Lock()
+	raw, ok := s.readSmallFileLocked(filepath.Join(dir, name))
+	var v int64
+	if ok {
+		v = ParseLimitInt64(raw)
+	}
+	s.cacheMu.Unlock()
+	return v
+}
+
+func (s *Server) readCgroupMemStat(dir string) MemStatCounters {
+	if dir == "" {
+		return MemStatCounters{}
+	}
+	s.cacheMu.Lock()
+	raw, ok := s.readSmallFileLocked(filepath.Join(dir, "memory.stat"))
+	var c MemStatCounters
+	if ok {
+		c = ParseMemStatCounters(raw)
+	}
+	s.cacheMu.Unlock()
+	return c
+}
+
+func (s *Server) readCgroupCPUStat(dir string) CPUStatCounters {
+	if dir == "" {
+		return CPUStatCounters{}
+	}
+	s.cacheMu.Lock()
+	raw, ok := s.readSmallFileLocked(filepath.Join(dir, "cpu.stat"))
+	var c CPUStatCounters
+	if ok {
+		c = ParseCPUStatCounters(raw)
+	}
+	s.cacheMu.Unlock()
+	return c
 }
 
 func (s *Server) resolveCallerCgroups(pid uint32) (ctrDir, podDir, podUID string) {
 	if pid == 0 {
 		return "", "", ""
 	}
-	raw, err := os.ReadFile(fmt.Sprintf("/proc/%d/cgroup", pid))
-	if err != nil {
+	var pbuf [32]byte
+	pb := append(pbuf[:0], "/proc/"...)
+	pb = strconv.AppendUint(pb, uint64(pid), 10)
+	pb = append(pb, "/cgroup"...)
+
+	s.cacheMu.Lock()
+	raw, ok := s.readSmallFileLocked(string(pb))
+	if !ok {
+		s.cacheMu.Unlock()
 		return "", "", ""
 	}
-	var rel string
-	for line := range strings.SplitSeq(string(raw), "\n") {
-		if after, ok := strings.CutPrefix(strings.TrimSpace(line), "0::"); ok {
-			rel = after
+	var relBytes []byte
+	rem := raw
+	for len(rem) > 0 {
+		var line []byte
+		if nl := bytes.IndexByte(rem, '\n'); nl >= 0 {
+			line = rem[:nl]
+			rem = rem[nl+1:]
+		} else {
+			line = rem
+			rem = nil
+		}
+		line = trimSpaceBytes(line)
+		if bytes.HasPrefix(line, []byte("0::")) {
+			relBytes = line[3:]
 			break
 		}
 	}
+	rel := string(relBytes)
+	s.cacheMu.Unlock()
+
 	if rel == "" || rel == "/" {
 		return "", "", ""
 	}
 	relClean := path.Clean("/" + rel)
-	ctrDir = filepath.Join(s.CgroupRoot, strings.TrimPrefix(relClean, "/"))
+	if relClean == "/" || relClean == "." {
+		return "", "", ""
+	}
+	cleanRoot := filepath.Clean(s.CgroupRoot)
+	ctrDir = filepath.Join(cleanRoot, strings.TrimPrefix(relClean, "/"))
+	if !strings.HasPrefix(ctrDir, cleanRoot+"/") {
+		return "", "", ""
+	}
 	podUID = ExtractPodUIDFromCgroup(relClean)
 	if podUID != "" {
-		// Walk upward until the segment carrying the pod UID is reached so nested
-		// sub-cgroups (e.g. <podCgroup>/docker/<cid>) still map cleanly to podDir.
-		cur := relClean
-		for cur != "/" && cur != "." {
-			base := path.Base(cur)
-			if ExtractPodUIDFromCgroup("/"+base) == podUID {
-				podDir = filepath.Join(s.CgroupRoot, strings.TrimPrefix(cur, "/"))
-				break
+		// Walk top-down so a container with delegated cgroupns cannot spoof a
+		// deeper sub-cgroup carrying a pod UID segment.
+		for i := 1; i < len(relClean); i++ {
+			if relClean[i] == '/' || i == len(relClean)-1 {
+				end := i
+				if i == len(relClean)-1 && relClean[i] != '/' {
+					end = len(relClean)
+				}
+				prefix := relClean[:end]
+				if ExtractPodUIDFromCgroup(prefix) == podUID {
+					cand := filepath.Join(cleanRoot, strings.TrimPrefix(prefix, "/"))
+					if strings.HasPrefix(cand, cleanRoot+"/") {
+						podDir = cand
+					}
+					break
+				}
 			}
-			cur = path.Dir(cur)
 		}
 	}
 	return ctrDir, podDir, podUID
@@ -873,16 +1164,16 @@ func (s *Server) resolveCallerCgroups(pid uint32) (ctrDir, podDir, podUID string
 
 func (s *Server) effectiveCPUs(ctrCg, podCg string, st PodState, hasState bool) int {
 	n := minPositiveInt(
-		readCgroupCPUMax(ctrCg),
-		readCgroupCPUMax(podCg),
-		readCgroupCPUSet(ctrCg),
-		readCgroupCPUSet(podCg),
+		s.readCgroupCPUMaxFast(ctrCg),
+		s.readCgroupCPUMaxFast(podCg),
+		s.readCgroupCPUSetFast(ctrCg),
+		s.readCgroupCPUSetFast(podCg),
 	)
 	if n > 0 {
 		return n
 	}
 	if hasState && st.CPULimit > 0 {
-		return st.CPULimit
+		return min(st.CPULimit, MaxVirtualCPUs)
 	}
 	return runtime.NumCPU()
 }
@@ -900,48 +1191,32 @@ func cgroupStartTimeNS(ctrCg string, st PodState, hasState bool) int64 {
 	return time.Now().UnixNano()
 }
 
-func readCgroupLimit(dir, name string) int64 {
+func (s *Server) readCgroupCPUMaxFast(dir string) int {
 	if dir == "" {
 		return 0
 	}
-	raw, err := os.ReadFile(filepath.Join(dir, name))
-	if err != nil {
-		return 0
+	s.cacheMu.Lock()
+	raw, ok := s.readSmallFileLocked(filepath.Join(dir, "cpu.max"))
+	var n int
+	if ok {
+		n = ParseCPUMax(raw)
 	}
-	return ParseLimitInt64(raw)
+	s.cacheMu.Unlock()
+	return n
 }
 
-func readCgroupKV(dir, name string) map[string]int64 {
-	if dir == "" {
-		return nil
-	}
-	raw, err := os.ReadFile(filepath.Join(dir, name))
-	if err != nil {
-		return nil
-	}
-	return ParseKeyValueInt64(raw)
-}
-
-func readCgroupCPUMax(dir string) int {
+func (s *Server) readCgroupCPUSetFast(dir string) int {
 	if dir == "" {
 		return 0
 	}
-	raw, err := os.ReadFile(filepath.Join(dir, "cpu.max"))
-	if err != nil {
-		return 0
+	s.cacheMu.Lock()
+	raw, ok := s.readSmallFileLocked(filepath.Join(dir, "cpuset.cpus.effective"))
+	var n int
+	if ok {
+		n = ParseCPUSetCount(raw)
 	}
-	return ParseCPUMax(raw)
-}
-
-func readCgroupCPUSet(dir string) int {
-	if dir == "" {
-		return 0
-	}
-	raw, err := os.ReadFile(filepath.Join(dir, "cpuset.cpus.effective"))
-	if err != nil {
-		return 0
-	}
-	return ParseCPUSetCount(raw)
+	s.cacheMu.Unlock()
+	return n
 }
 
 func minPositive64(vals ...int64) int64 {
@@ -1014,14 +1289,17 @@ func (s *Server) replyStatus(unique uint64, errno int32) {
 }
 
 func (s *Server) replyBytes(unique uint64, payload []byte) {
-	hdrSize := int(unsafe.Sizeof(fuseOutHeader{}))
-	pkt := make([]byte, hdrSize+len(payload))
-	hdr := (*fuseOutHeader)(unsafe.Pointer(&pkt[0]))
-	hdr.Len = uint32(len(pkt))
-	hdr.Error = 0
-	hdr.Unique = unique
-	copy(pkt[hdrSize:], payload)
-	_, _ = unix.Write(s.fuseFD, pkt)
+	hdr := fuseOutHeader{
+		Len:    uint32(int(unsafe.Sizeof(fuseOutHeader{})) + len(payload)),
+		Error:  0,
+		Unique: unique,
+	}
+	hdrSlice := unsafe.Slice((*byte)(unsafe.Pointer(&hdr)), unsafe.Sizeof(hdr))
+	if len(payload) == 0 {
+		_, _ = unix.Write(s.fuseFD, hdrSlice)
+		return
+	}
+	_, _ = unix.Writev(s.fuseFD, [][]byte{hdrSlice, payload})
 }
 
 func (s *Server) replyStruct(unique uint64, v any) {

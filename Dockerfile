@@ -1,4 +1,4 @@
-# Build static resview-nri binary (serves daemon, --serve-fuse, and --health-check modes)
+# Build static resview-nri binary (serves daemon, --serve-fuse, --oci-hook, and --health-check modes)
 ARG BASE_IMAGE=golang:1.26
 FROM --platform=$BUILDPLATFORM ${BASE_IMAGE} AS builder
 ARG TARGETOS=linux

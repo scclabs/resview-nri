@@ -25,8 +25,12 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/scclabs/resview-nri/internal/fusefs"
 )
 
 type ociHookState struct {
@@ -39,6 +43,19 @@ type ociConfig struct {
 	} `json:"root"`
 }
 
+func isValidPodKey(podKey string) bool {
+	if len(podKey) != 18 || !strings.HasPrefix(podKey, "p-") {
+		return false
+	}
+	for i := 2; i < len(podKey); i++ {
+		c := podKey[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
 // RunOCIHook executes inside the container's mount namespace right after runc
 // mounts /proc and /sys and right before overlay-nri's CreateContainer hook
 // moves /proc and /sys into the persistent OverlayFS merged root. Running as
@@ -49,17 +66,17 @@ func RunOCIHook(stdin io.Reader, runtimeRoot, podKey string) error {
 	if runtimeRoot == "" {
 		runtimeRoot = DefaultRuntimeRoot
 	}
-	if podKey == "" {
-		return errors.New("empty --pod-key")
+	if !isValidPodKey(podKey) {
+		return fmt.Errorf("invalid --pod-key %q", podKey)
 	}
 	var state ociHookState
 	if err := json.NewDecoder(io.LimitReader(stdin, 1<<20)).Decode(&state); err != nil {
 		return fmt.Errorf("decode OCI hook state: %w", err)
 	}
-	if state.Bundle == "" {
-		return errors.New("OCI hook state has empty bundle path")
+	if state.Bundle == "" || !filepath.IsAbs(state.Bundle) {
+		return fmt.Errorf("OCI hook state has invalid bundle path %q", state.Bundle)
 	}
-	rootfs, err := resolveBundleRootfs(state.Bundle)
+	rootfs, err := resolveBundleRootfs(filepath.Clean(state.Bundle))
 	if err != nil {
 		return err
 	}
@@ -68,9 +85,10 @@ func RunOCIHook(stdin io.Reader, runtimeRoot, podKey string) error {
 	podDir := filepath.Join(runtimeRoot, "pods", podKey)
 
 	type mountPair struct {
-		src      string
-		dst      string
-		optional bool
+		src         string
+		dst         string
+		optional    bool
+		makePrivate bool
 	}
 	pairs := []mountPair{
 		// Dynamic Cgroup v2 FUSE virtual files
@@ -84,24 +102,15 @@ func RunOCIHook(stdin io.Reader, runtimeRoot, podKey string) error {
 		{src: filepath.Join(podDir, "partitions"), dst: "proc/partitions", optional: true},
 		{src: filepath.Join(podDir, "sys-cpu"), dst: "sys/devices/system/cpu"},
 		{src: filepath.Join(podDir, "sys-node"), dst: "sys/devices/system/node", optional: true},
-		{src: filepath.Join(podDir, "sys-block"), dst: "sys/block"},
+		// Isolate sys/block as MS_PRIVATE so child blockstat mounts below never
+		// propagate back into runtimeRoot or sibling containers in the same Pod.
+		{src: filepath.Join(podDir, "sys-block"), dst: "sys/block", makePrivate: true},
 	}
 
-	const roFlags = unix.MS_BIND | unix.MS_REMOUNT | unix.MS_RDONLY | unix.MS_NOSUID | unix.MS_NODEV | unix.MS_NOEXEC
 	for _, mp := range pairs {
-		dstPath := filepath.Join(rootfs, mp.dst)
-		if _, err := os.Stat(dstPath); err != nil {
-			if mp.optional {
-				continue
-			}
-			return fmt.Errorf("mount target %s missing: %w", dstPath, err)
+		if err := bindMountNoFollow(rootfs, mp.dst, mp.src, mp.optional, mp.makePrivate); err != nil {
+			return err
 		}
-		if err := unix.Mount(mp.src, dstPath, "", unix.MS_BIND, ""); err != nil {
-			return fmt.Errorf("bind mount %s -> %s: %w", mp.src, dstPath, err)
-		}
-		// Lock mount read-only + nosuid/nodev/noexec. Ignore EINVAL/EPERM if
-		// source mount is already read-only FUSE with stricter flags.
-		_ = unix.Mount("", dstPath, "", roFlags, "")
 	}
 
 	// Bind dynamic FUSE /sys/block/<vdev>/stat files for each Pod-owned block
@@ -109,24 +118,88 @@ func RunOCIHook(stdin io.Reader, runtimeRoot, podKey string) error {
 	sysBlockPodDir := filepath.Join(podDir, "sys-block")
 	if entries, readErr := os.ReadDir(sysBlockPodDir); readErr == nil {
 		for _, e := range entries {
-			if !e.IsDir() {
+			if !e.IsDir() || !fusefs.IsSafeDevName(e.Name()) {
 				continue
 			}
 			srcStat := filepath.Join(fuseDir, "blockstat-"+e.Name())
 			if _, statErr := os.Stat(srcStat); statErr != nil {
 				continue
 			}
-			dstStat := filepath.Join(rootfs, "sys/block", e.Name(), "stat")
-			if _, statErr := os.Stat(dstStat); statErr != nil {
-				continue
+			dstRel := filepath.ToSlash(filepath.Join("sys/block", e.Name(), "stat"))
+			if err := bindMountNoFollow(rootfs, dstRel, srcStat, true, false); err != nil {
+				return err
 			}
-			if err := unix.Mount(srcStat, dstStat, "", unix.MS_BIND, ""); err != nil {
-				return fmt.Errorf("bind mount %s -> %s: %w", srcStat, dstStat, err)
-			}
-			_ = unix.Mount("", dstStat, "", roFlags, "")
 		}
 	}
 	return nil
+}
+
+func bindMountNoFollow(rootfs, relDst, src string, optional, makePrivate bool) error {
+	const roFlags = unix.MS_BIND | unix.MS_REMOUNT | unix.MS_RDONLY | unix.MS_NOSUID | unix.MS_NODEV | unix.MS_NOEXEC
+
+	fd, err := openNoFollowUnderRoot(rootfs, relDst)
+	if err != nil {
+		if optional && errors.Is(err, unix.ENOENT) {
+			return nil
+		}
+		return fmt.Errorf("resolve mount target %s under %s: %w", relDst, rootfs, err)
+	}
+	defer func() { _ = unix.Close(fd) }()
+
+	fdPath := "/proc/self/fd/" + strconv.Itoa(fd)
+	if err := unix.Mount(src, fdPath, "", unix.MS_BIND, ""); err != nil {
+		return fmt.Errorf("bind mount %s -> %s: %w", src, filepath.Join(rootfs, relDst), err)
+	}
+	if makePrivate {
+		// Prevent sub-mounts beneath this bind mount from propagating back into
+		// runtimeRoot (which is MS_SHARED).
+		_ = unix.Mount("", fdPath, "", unix.MS_PRIVATE, "")
+	}
+	// Lock mount read-only + nosuid/nodev/noexec. Ignore EINVAL/EPERM if
+	// source mount is already read-only FUSE with stricter flags.
+	_ = unix.Mount("", fdPath, "", roFlags, "")
+	return nil
+}
+
+// openNoFollowUnderRoot walks relPath component-by-component starting from rootfs
+// with O_NOFOLLOW | O_PATH and verifies via Fstat that no component is a symlink
+// (on Linux, O_PATH|O_NOFOLLOW opens the symlink itself instead of returning ELOOP).
+func openNoFollowUnderRoot(rootfs, relPath string) (int, error) {
+	cleanRel := filepath.Clean(relPath)
+	if cleanRel == "." || cleanRel == "/" || strings.HasPrefix(cleanRel, "..") || filepath.IsAbs(cleanRel) {
+		return -1, fmt.Errorf("unsafe relative mount path %q", relPath)
+	}
+	curFD, err := unix.Open(rootfs, unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return -1, err
+	}
+	parts := strings.Split(cleanRel, string(filepath.Separator))
+	for i, part := range parts {
+		if part == "" || part == "." || part == ".." {
+			_ = unix.Close(curFD)
+			return -1, fmt.Errorf("invalid path component %q in %q", part, relPath)
+		}
+		flags := unix.O_PATH | unix.O_NOFOLLOW | unix.O_CLOEXEC
+		if i < len(parts)-1 {
+			flags |= unix.O_DIRECTORY
+		}
+		nextFD, err := unix.Openat(curFD, part, flags, 0)
+		_ = unix.Close(curFD)
+		if err != nil {
+			return -1, err
+		}
+		var st unix.Stat_t
+		if err := unix.Fstat(nextFD, &st); err != nil {
+			_ = unix.Close(nextFD)
+			return -1, err
+		}
+		if st.Mode&unix.S_IFMT == unix.S_IFLNK {
+			_ = unix.Close(nextFD)
+			return -1, unix.ELOOP
+		}
+		curFD = nextFD
+	}
+	return curFD, nil
 }
 
 func resolveBundleRootfs(bundle string) (string, error) {
@@ -144,5 +217,9 @@ func resolveBundleRootfs(bundle string) (string, error) {
 	if filepath.IsAbs(cfg.Root.Path) {
 		return filepath.Clean(cfg.Root.Path), nil
 	}
-	return filepath.Join(bundle, cfg.Root.Path), nil
+	joined := filepath.Clean(filepath.Join(bundle, cfg.Root.Path))
+	if !strings.HasPrefix(joined, bundle+"/") && joined != bundle {
+		return "", fmt.Errorf("bundle root.path %q escapes bundle %q", cfg.Root.Path, bundle)
+	}
+	return joined, nil
 }

@@ -26,6 +26,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/containerd/nri/pkg/api"
 	"golang.org/x/sys/unix"
@@ -152,19 +153,27 @@ func isIgnoredMountDest(dest string) bool {
 	return false
 }
 
+var (
+	hostRootOnce  sync.Once
+	hostRootMajor uint32
+	hostRootMinor uint32
+)
+
 func hostRootBlockDev() (uint32, uint32) {
-	var st unix.Stat_t
-	// In hostPID=true container, /proc/1/root points to the real host rootfs.
-	if err := unix.Stat("/proc/1/root", &st); err != nil {
-		return 0, 0
-	}
-	maj := unix.Major(st.Dev)
-	min := unix.Minor(st.Dev)
-	if maj == 0 {
-		return 0, 0
-	}
-	wholeMaj, wholeMin, _ := resolveWholeDisk(maj, min)
-	return wholeMaj, wholeMin
+	hostRootOnce.Do(func() {
+		var st unix.Stat_t
+		// In hostPID=true container, /proc/1/root points to the real host rootfs.
+		if err := unix.Stat("/proc/1/root", &st); err != nil {
+			return
+		}
+		maj := unix.Major(st.Dev)
+		min := unix.Minor(st.Dev)
+		if maj == 0 {
+			return
+		}
+		hostRootMajor, hostRootMinor, _ = resolveWholeDisk(maj, min)
+	})
+	return hostRootMajor, hostRootMinor
 }
 
 func statHostPath(hostPath string, st *unix.Stat_t) error {

@@ -18,11 +18,13 @@ package fusefs
 
 import (
 	"bytes"
-	"fmt"
 	"math"
 	"strconv"
-	"strings"
 )
+
+// MaxVirtualCPUs bounds synthesized CPU counts (matching Linux NR_CPUS ceiling)
+// to prevent memory/inode DoS from malformed quotas or cpuset strings.
+const MaxVirtualCPUs = 8192
 
 // IOStatEntry holds one major:minor line parsed from cgroup v2 io.stat.
 type IOStatEntry struct {
@@ -43,17 +45,242 @@ type HostDiskstat struct {
 	RqTicks       uint64
 }
 
+// MemStatCounters holds the cgroup v2 memory.stat fields needed by RenderMeminfo.
+type MemStatCounters struct {
+	Anon              int64
+	File              int64
+	Shmem             int64
+	SlabReclaimable   int64
+	SlabUnreclaimable int64
+	ActiveAnon        int64
+	InactiveAnon      int64
+	ActiveFile        int64
+	InactiveFile      int64
+	Unevictable       int64
+	FileDirty         int64
+	FileWriteback     int64
+	FileMapped        int64
+	KernelStack       int64
+	PageTables        int64
+}
+
+// CPUStatCounters holds the cgroup v2 cpu.stat fields needed by stat/uptime.
+type CPUStatCounters struct {
+	UsageUsec  int64
+	UserUsec   int64
+	SystemUsec int64
+}
+
+func trimSpaceBytes(b []byte) []byte {
+	start := 0
+	for start < len(b) && isSpaceByte(b[start]) {
+		start++
+	}
+	end := len(b)
+	for end > start && isSpaceByte(b[end-1]) {
+		end--
+	}
+	return b[start:end]
+}
+
+func isSpaceByte(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\v' || c == '\f'
+}
+
+func nextTokenBytes(b []byte) (tok, rest []byte) {
+	i := 0
+	for i < len(b) && isSpaceByte(b[i]) {
+		i++
+	}
+	if i >= len(b) {
+		return nil, nil
+	}
+	j := i
+	for j < len(b) && !isSpaceByte(b[j]) {
+		j++
+	}
+	return b[i:j], b[j:]
+}
+
+func parseInt64Bytes(b []byte) (int64, bool) {
+	if len(b) == 0 {
+		return 0, false
+	}
+	neg := false
+	i := 0
+	switch b[0] {
+	case '-':
+		neg = true
+		i = 1
+	case '+':
+		i = 1
+	}
+	if i >= len(b) {
+		return 0, false
+	}
+	var v uint64
+	for ; i < len(b); i++ {
+		c := b[i]
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+		d := uint64(c - '0')
+		if v > (math.MaxInt64-d)/10 {
+			if neg && v == 922337203685477580 && d == 8 && i == len(b)-1 {
+				return math.MinInt64, true
+			}
+			return 0, false
+		}
+		v = v*10 + d
+	}
+	if neg {
+		return -int64(v), true
+	}
+	return int64(v), true
+}
+
+func parseUint64Bytes(b []byte) (uint64, bool) {
+	if len(b) == 0 {
+		return 0, false
+	}
+	var v uint64
+	for i := 0; i < len(b); i++ {
+		c := b[i]
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+		d := uint64(c - '0')
+		if v > (math.MaxUint64-d)/10 {
+			return 0, false
+		}
+		v = v*10 + d
+	}
+	return v, true
+}
+
+func parseMajorMinorBytes(b []byte) (maj, min uint32, ok bool) {
+	colon := bytes.IndexByte(b, ':')
+	if colon <= 0 || colon >= len(b)-1 {
+		return 0, 0, false
+	}
+	m1, ok1 := parseUint64Bytes(b[:colon])
+	m2, ok2 := parseUint64Bytes(b[colon+1:])
+	if !ok1 || !ok2 || m1 > math.MaxUint32 || m2 > math.MaxUint32 {
+		return 0, 0, false
+	}
+	return uint32(m1), uint32(m2), true
+}
+
+// ParseMemStatCounters parses cgroup v2 memory.stat without heap allocations.
+func ParseMemStatCounters(raw []byte) MemStatCounters {
+	var c MemStatCounters
+	for len(raw) > 0 {
+		var line []byte
+		if nl := bytes.IndexByte(raw, '\n'); nl >= 0 {
+			line = raw[:nl]
+			raw = raw[nl+1:]
+		} else {
+			line = raw
+			raw = nil
+		}
+		k, rest := nextTokenBytes(line)
+		if len(k) == 0 {
+			continue
+		}
+		vTok, _ := nextTokenBytes(rest)
+		v, ok := parseInt64Bytes(vTok)
+		if !ok {
+			continue
+		}
+		switch string(k) {
+		case "anon":
+			c.Anon = v
+		case "file":
+			c.File = v
+		case "shmem":
+			c.Shmem = v
+		case "slab_reclaimable":
+			c.SlabReclaimable = v
+		case "slab_unreclaimable":
+			c.SlabUnreclaimable = v
+		case "active_anon":
+			c.ActiveAnon = v
+		case "inactive_anon":
+			c.InactiveAnon = v
+		case "active_file":
+			c.ActiveFile = v
+		case "inactive_file":
+			c.InactiveFile = v
+		case "unevictable":
+			c.Unevictable = v
+		case "file_dirty":
+			c.FileDirty = v
+		case "file_writeback":
+			c.FileWriteback = v
+		case "file_mapped":
+			c.FileMapped = v
+		case "kernel_stack":
+			c.KernelStack = v
+		case "pagetables":
+			c.PageTables = v
+		}
+	}
+	return c
+}
+
+// ParseCPUStatCounters parses cgroup v2 cpu.stat without heap allocations.
+func ParseCPUStatCounters(raw []byte) CPUStatCounters {
+	var c CPUStatCounters
+	for len(raw) > 0 {
+		var line []byte
+		if nl := bytes.IndexByte(raw, '\n'); nl >= 0 {
+			line = raw[:nl]
+			raw = raw[nl+1:]
+		} else {
+			line = raw
+			raw = nil
+		}
+		k, rest := nextTokenBytes(line)
+		if len(k) == 0 {
+			continue
+		}
+		vTok, _ := nextTokenBytes(rest)
+		v, ok := parseInt64Bytes(vTok)
+		if !ok {
+			continue
+		}
+		switch string(k) {
+		case "usage_usec":
+			c.UsageUsec = v
+		case "user_usec":
+			c.UserUsec = v
+		case "system_usec":
+			c.SystemUsec = v
+		}
+	}
+	return c
+}
+
 // ParseKeyValueInt64 parses whitespace-separated "key value" lines (cgroup v2
 // memory.stat / cpu.stat).
 func ParseKeyValueInt64(raw []byte) map[string]int64 {
 	out := make(map[string]int64, 32)
-	for line := range strings.SplitSeq(string(raw), "\n") {
-		fields := strings.Fields(line)
-		if len(fields) < 2 {
+	for len(raw) > 0 {
+		var line []byte
+		if nl := bytes.IndexByte(raw, '\n'); nl >= 0 {
+			line = raw[:nl]
+			raw = raw[nl+1:]
+		} else {
+			line = raw
+			raw = nil
+		}
+		k, rest := nextTokenBytes(line)
+		if len(k) == 0 {
 			continue
 		}
-		if v, err := strconv.ParseInt(fields[1], 10, 64); err == nil {
-			out[fields[0]] = v
+		vTok, _ := nextTokenBytes(rest)
+		if v, ok := parseInt64Bytes(vTok); ok {
+			out[string(k)] = v
 		}
 	}
 	return out
@@ -61,56 +288,76 @@ func ParseKeyValueInt64(raw []byte) map[string]int64 {
 
 // ParseLimitInt64 parses a single integer or "max" (returning 0 for unlimited).
 func ParseLimitInt64(raw []byte) int64 {
-	s := strings.TrimSpace(string(raw))
-	if s == "" || s == "max" {
+	s := trimSpaceBytes(raw)
+	if len(s) == 0 || (len(s) == 3 && s[0] == 'm' && s[1] == 'a' && s[2] == 'x') {
 		return 0
 	}
-	v, err := strconv.ParseInt(s, 10, 64)
-	if err != nil || v <= 0 {
+	v, ok := parseInt64Bytes(s)
+	if !ok || v <= 0 {
 		return 0
 	}
 	return v
 }
 
 // ParseCPUMax parses cgroup v2 cpu.max ("<quota> <period>") and returns the
-// rounded-up logical CPU count, or 0 when unlimited ("max").
+// rounded-up logical CPU count (capped at MaxVirtualCPUs), or 0 when unlimited ("max").
 func ParseCPUMax(raw []byte) int {
-	fields := strings.Fields(string(raw))
-	if len(fields) < 2 || fields[0] == "max" {
+	f0, rest := nextTokenBytes(raw)
+	if len(f0) == 0 || (len(f0) == 3 && f0[0] == 'm' && f0[1] == 'a' && f0[2] == 'x') {
 		return 0
 	}
-	quota, err1 := strconv.ParseInt(fields[0], 10, 64)
-	period, err2 := strconv.ParseInt(fields[1], 10, 64)
-	if err1 != nil || err2 != nil || quota <= 0 || period <= 0 {
+	f1, _ := nextTokenBytes(rest)
+	quota, ok1 := parseInt64Bytes(f0)
+	period, ok2 := parseInt64Bytes(f1)
+	if !ok1 || !ok2 || quota <= 0 || period <= 0 {
 		return 0
 	}
-	n := int((quota + period - 1) / period)
-	if n < 1 {
-		n = 1
+	// Avoid signed overflow on (quota + period - 1).
+	q := uint64(quota)
+	p := uint64(period)
+	n := (q-1)/p + 1
+	if n > MaxVirtualCPUs {
+		return MaxVirtualCPUs
 	}
-	return n
+	return int(n)
 }
 
-// ParseCPUSetCount counts CPUs listed in a Linux cpulist string (e.g. "0-3,8-11").
+// ParseCPUSetCount counts CPUs listed in a Linux cpulist string (e.g. "0-3,8-11"),
+// bounded by MaxVirtualCPUs.
 func ParseCPUSetCount(raw []byte) int {
-	s := strings.TrimSpace(string(raw))
-	if s == "" {
+	s := trimSpaceBytes(raw)
+	if len(s) == 0 {
 		return 0
 	}
 	total := 0
-	for part := range strings.SplitSeq(s, ",") {
-		part = strings.TrimSpace(part)
-		if part == "" {
+	for len(s) > 0 {
+		var part []byte
+		if comma := bytes.IndexByte(s, ','); comma >= 0 {
+			part = s[:comma]
+			s = s[comma+1:]
+		} else {
+			part = s
+			s = nil
+		}
+		part = trimSpaceBytes(part)
+		if len(part) == 0 {
 			continue
 		}
-		if loStr, hiStr, ok := strings.Cut(part, "-"); ok {
-			lo, err1 := strconv.Atoi(loStr)
-			hi, err2 := strconv.Atoi(hiStr)
-			if err1 == nil && err2 == nil && hi >= lo {
-				total += hi - lo + 1
+		if dash := bytes.IndexByte(part, '-'); dash >= 0 {
+			lo, ok1 := parseInt64Bytes(part[:dash])
+			hi, ok2 := parseInt64Bytes(part[dash+1:])
+			if ok1 && ok2 && lo >= 0 && hi >= lo {
+				span := hi - lo + 1
+				if span > MaxVirtualCPUs-int64(total) {
+					return MaxVirtualCPUs
+				}
+				total += int(span)
 			}
-		} else if _, err := strconv.Atoi(part); err == nil {
+		} else if idx, ok := parseInt64Bytes(part); ok && idx >= 0 {
 			total++
+			if total >= MaxVirtualCPUs {
+				return MaxVirtualCPUs
+			}
 		}
 	}
 	return total
@@ -118,71 +365,342 @@ func ParseCPUSetCount(raw []byte) int {
 
 // ParseIOStat parses cgroup v2 io.stat into a map keyed by "major:minor".
 func ParseIOStat(raw []byte) map[string]IOStatEntry {
-	out := make(map[string]IOStatEntry)
-	for line := range strings.SplitSeq(string(raw), "\n") {
-		fields := strings.Fields(line)
-		if len(fields) < 2 {
+	out := make(map[string]IOStatEntry, 8)
+	for len(raw) > 0 {
+		var line []byte
+		if nl := bytes.IndexByte(raw, '\n'); nl >= 0 {
+			line = raw[:nl]
+			raw = raw[nl+1:]
+		} else {
+			line = raw
+			raw = nil
+		}
+		devTok, rest := nextTokenBytes(line)
+		if len(devTok) == 0 || len(trimSpaceBytes(rest)) == 0 {
 			continue
 		}
-		var e IOStatEntry
-		for _, tok := range fields[1:] {
-			k, vStr, ok := strings.Cut(tok, "=")
-			if !ok {
-				continue
-			}
-			v, err := strconv.ParseUint(vStr, 10, 64)
-			if err != nil {
-				continue
-			}
-			switch k {
-			case "rbytes":
-				e.RBytes = v
-			case "wbytes":
-				e.WBytes = v
-			case "rios":
-				e.RIos = v
-			case "wios":
-				e.WIos = v
-			case "dbytes":
-				e.DBytes = v
-			case "dios":
-				e.DIos = v
-			}
-		}
-		out[fields[0]] = e
+		out[string(devTok)] = parseIOStatFields(rest)
 	}
 	return out
+}
+
+func parseIOStatFields(rest []byte) IOStatEntry {
+	var e IOStatEntry
+	for len(rest) > 0 {
+		var tok []byte
+		tok, rest = nextTokenBytes(rest)
+		if len(tok) == 0 {
+			break
+		}
+		eq := bytes.IndexByte(tok, '=')
+		if eq <= 0 {
+			continue
+		}
+		k := tok[:eq]
+		v, ok := parseUint64Bytes(tok[eq+1:])
+		if !ok {
+			continue
+		}
+		switch string(k) {
+		case "rbytes":
+			e.RBytes = v
+		case "wbytes":
+			e.WBytes = v
+		case "rios":
+			e.RIos = v
+		case "wios":
+			e.WIos = v
+		case "dbytes":
+			e.DBytes = v
+		case "dios":
+			e.DIos = v
+		}
+	}
+	return e
+}
+
+// ParseIOStatForDevices extracts io.stat entries strictly for devs without map allocations.
+func ParseIOStatForDevices(raw []byte, devs []BlockDevice, out []IOStatEntry) {
+	for len(raw) > 0 {
+		var line []byte
+		if nl := bytes.IndexByte(raw, '\n'); nl >= 0 {
+			line = raw[:nl]
+			raw = raw[nl+1:]
+		} else {
+			line = raw
+			raw = nil
+		}
+		devTok, rest := nextTokenBytes(line)
+		if len(devTok) == 0 {
+			continue
+		}
+		maj, min, ok := parseMajorMinorBytes(devTok)
+		if !ok {
+			continue
+		}
+		for i := range devs {
+			if devs[i].Major == maj && devs[i].Minor == min {
+				out[i] = parseIOStatFields(rest)
+				break
+			}
+		}
+	}
 }
 
 // ParseHostDiskstats parses host /proc/diskstats timing fields keyed by "major:minor".
 func ParseHostDiskstats(raw []byte) map[string]HostDiskstat {
-	out := make(map[string]HostDiskstat)
-	for line := range strings.SplitSeq(string(raw), "\n") {
-		fields := strings.Fields(line)
-		if len(fields) < 14 {
+	out := make(map[string]HostDiskstat, 16)
+	for len(raw) > 0 {
+		var line []byte
+		if nl := bytes.IndexByte(raw, '\n'); nl >= 0 {
+			line = raw[:nl]
+			raw = raw[nl+1:]
+		} else {
+			line = raw
+			raw = nil
+		}
+		maj, min, hs, ok := parseHostDiskstatLine(line)
+		if !ok {
 			continue
 		}
-		key := fields[0] + ":" + fields[1]
-		rdTicks, _ := strconv.ParseUint(fields[6], 10, 64)
-		wrTicks, _ := strconv.ParseUint(fields[10], 10, 64)
-		iosPgr, _ := strconv.ParseUint(fields[11], 10, 64)
-		totTicks, _ := strconv.ParseUint(fields[12], 10, 64)
-		rqTicks, _ := strconv.ParseUint(fields[13], 10, 64)
-		out[key] = HostDiskstat{
-			RdTicks:       rdTicks,
-			WrTicks:       wrTicks,
-			IOsInProgress: iosPgr,
-			TotTicks:      totTicks,
-			RqTicks:       rqTicks,
-		}
+		var keyBuf [24]byte
+		kb := strconv.AppendUint(keyBuf[:0], uint64(maj), 10)
+		kb = append(kb, ':')
+		kb = strconv.AppendUint(kb, uint64(min), 10)
+		out[string(kb)] = hs
 	}
 	return out
 }
 
-// RenderMeminfo synthesizes a container-scoped /proc/meminfo matching procps
-// `free`, `top`, `vmstat`, and psutil expectations using cgroup v2 counters.
-func RenderMeminfo(hostMeminfo []byte, cgMemMax, cgMemCurrent int64, cgStat map[string]int64, cgSwapMax, cgSwapCurrent int64) []byte {
-	hostMemTotalKB := parseMeminfoKB(hostMeminfo, "MemTotal")
+func parseHostDiskstatLine(line []byte) (maj, min uint32, hs HostDiskstat, ok bool) {
+	var f [14][]byte
+	rest := line
+	for idx := range 14 {
+		f[idx], rest = nextTokenBytes(rest)
+		if len(f[idx]) == 0 {
+			return 0, 0, HostDiskstat{}, false
+		}
+	}
+	m1, ok1 := parseUint64Bytes(f[0])
+	m2, ok2 := parseUint64Bytes(f[1])
+	if !ok1 || !ok2 || m1 > math.MaxUint32 || m2 > math.MaxUint32 {
+		return 0, 0, HostDiskstat{}, false
+	}
+	hs.RdTicks, _ = parseUint64Bytes(f[6])
+	hs.WrTicks, _ = parseUint64Bytes(f[10])
+	hs.IOsInProgress, _ = parseUint64Bytes(f[11])
+	hs.TotTicks, _ = parseUint64Bytes(f[12])
+	hs.RqTicks, _ = parseUint64Bytes(f[13])
+	return uint32(m1), uint32(m2), hs, true
+}
+
+// ParseHostDiskstatsForDevices extracts host diskstats strictly for matching
+// exclusive devices without map allocations.
+func ParseHostDiskstatsForDevices(raw []byte, devs []BlockDevice, out []HostDiskstat) {
+	for len(raw) > 0 {
+		var line []byte
+		if nl := bytes.IndexByte(raw, '\n'); nl >= 0 {
+			line = raw[:nl]
+			raw = raw[nl+1:]
+		} else {
+			line = raw
+			raw = nil
+		}
+		maj, min, hs, ok := parseHostDiskstatLine(line)
+		if !ok {
+			continue
+		}
+		for i := range devs {
+			if devs[i].Exclusive && devs[i].Major == maj && devs[i].Minor == min {
+				out[i] = hs
+				break
+			}
+		}
+	}
+}
+
+const (
+	ovMemTotal = iota
+	ovMemFree
+	ovMemAvailable
+	ovBuffers
+	ovCached
+	ovSwapCached
+	ovActive
+	ovInactive
+	ovActiveAnon
+	ovInactiveAnon
+	ovActiveFile
+	ovInactiveFile
+	ovUnevictable
+	ovMlocked
+	ovSwapTotal
+	ovSwapFree
+	ovDirty
+	ovWriteback
+	ovAnonPages
+	ovMapped
+	ovShmem
+	ovKReclaimable
+	ovSlab
+	ovSReclaimable
+	ovSUnreclaim
+	ovKernelStack
+	ovPageTables
+	numMemOverrides
+)
+
+var memOverrideNames = [numMemOverrides]string{
+	ovMemTotal:     "MemTotal",
+	ovMemFree:      "MemFree",
+	ovMemAvailable: "MemAvailable",
+	ovBuffers:      "Buffers",
+	ovCached:       "Cached",
+	ovSwapCached:   "SwapCached",
+	ovActive:       "Active",
+	ovInactive:     "Inactive",
+	ovActiveAnon:   "Active(anon)",
+	ovInactiveAnon: "Inactive(anon)",
+	ovActiveFile:   "Active(file)",
+	ovInactiveFile: "Inactive(file)",
+	ovUnevictable:  "Unevictable",
+	ovMlocked:      "Mlocked",
+	ovSwapTotal:    "SwapTotal",
+	ovSwapFree:     "SwapFree",
+	ovDirty:        "Dirty",
+	ovWriteback:    "Writeback",
+	ovAnonPages:    "AnonPages",
+	ovMapped:       "Mapped",
+	ovShmem:        "Shmem",
+	ovKReclaimable: "KReclaimable",
+	ovSlab:         "Slab",
+	ovSReclaimable: "SReclaimable",
+	ovSUnreclaim:   "SUnreclaim",
+	ovKernelStack:  "KernelStack",
+	ovPageTables:   "PageTables",
+}
+
+var essentialMemOverrides = [8]int{
+	ovMemTotal, ovMemFree, ovMemAvailable, ovBuffers,
+	ovCached, ovShmem, ovSwapTotal, ovSwapFree,
+}
+
+func matchMeminfoKey(key []byte) int {
+	switch string(key) {
+	case "MemTotal":
+		return ovMemTotal
+	case "MemFree":
+		return ovMemFree
+	case "MemAvailable":
+		return ovMemAvailable
+	case "Buffers":
+		return ovBuffers
+	case "Cached":
+		return ovCached
+	case "SwapCached":
+		return ovSwapCached
+	case "Active":
+		return ovActive
+	case "Inactive":
+		return ovInactive
+	case "Active(anon)":
+		return ovActiveAnon
+	case "Inactive(anon)":
+		return ovInactiveAnon
+	case "Active(file)":
+		return ovActiveFile
+	case "Inactive(file)":
+		return ovInactiveFile
+	case "Unevictable":
+		return ovUnevictable
+	case "Mlocked":
+		return ovMlocked
+	case "SwapTotal":
+		return ovSwapTotal
+	case "SwapFree":
+		return ovSwapFree
+	case "Dirty":
+		return ovDirty
+	case "Writeback":
+		return ovWriteback
+	case "AnonPages":
+		return ovAnonPages
+	case "Mapped":
+		return ovMapped
+	case "Shmem":
+		return ovShmem
+	case "KReclaimable":
+		return ovKReclaimable
+	case "Slab":
+		return ovSlab
+	case "SReclaimable":
+		return ovSReclaimable
+	case "SUnreclaim":
+		return ovSUnreclaim
+	case "KernelStack":
+		return ovKernelStack
+	case "PageTables":
+		return ovPageTables
+	default:
+		return -1
+	}
+}
+
+// MeminfoTemplate is a pre-parsed host /proc/meminfo layout so hot-path
+// rendering can skip scanning host lines.
+type MeminfoTemplate struct {
+	HostMemTotalKB int64
+	RawSize        int
+	Lines          []meminfoLine
+	MissingEss     []int
+}
+
+type meminfoLine struct {
+	OverrideIdx int // -1 for passthrough static line
+	StaticLine  []byte
+}
+
+// ParseMeminfoTemplate pre-parses host /proc/meminfo for repeated fast rendering.
+func ParseMeminfoTemplate(hostMeminfo []byte) *MeminfoTemplate {
+	t := &MeminfoTemplate{
+		HostMemTotalKB: parseMeminfoKB(hostMeminfo, "MemTotal"),
+		RawSize:        len(hostMeminfo),
+		Lines:          make([]meminfoLine, 0, 56),
+	}
+	var seen [numMemOverrides]bool
+	rem := hostMeminfo
+	for len(rem) > 0 {
+		var line []byte
+		if nl := bytes.IndexByte(rem, '\n'); nl >= 0 {
+			line = rem[:nl]
+			rem = rem[nl+1:]
+		} else {
+			line = rem
+			rem = nil
+		}
+		if len(line) == 0 {
+			continue
+		}
+		if colon := bytes.IndexByte(line, ':'); colon > 0 {
+			if idx := matchMeminfoKey(line[:colon]); idx >= 0 {
+				seen[idx] = true
+				t.Lines = append(t.Lines, meminfoLine{OverrideIdx: idx})
+				continue
+			}
+		}
+		cp := make([]byte, len(line))
+		copy(cp, line)
+		t.Lines = append(t.Lines, meminfoLine{OverrideIdx: -1, StaticLine: cp})
+	}
+	for _, idx := range essentialMemOverrides {
+		if !seen[idx] {
+			t.MissingEss = append(t.MissingEss, idx)
+		}
+	}
+	return t
+}
+
+func computeMemOverrides(hostMemTotalKB, cgMemMax, cgMemCurrent int64, c MemStatCounters, cgSwapMax, cgSwapCurrent int64) (ov [numMemOverrides]int64, ok bool) {
 	memTotalKB := hostMemTotalKB
 	if cgMemMax > 0 {
 		limitKB := cgMemMax / 1024
@@ -191,111 +709,191 @@ func RenderMeminfo(hostMeminfo []byte, cgMemMax, cgMemCurrent int64, cgStat map[
 		}
 	}
 	if memTotalKB <= 0 {
-		return hostMeminfo
+		return ov, false
 	}
 
 	currentKB := clampRange(cgMemCurrent/1024, 0, memTotalKB)
 	memFreeKB := clampRange(memTotalKB-currentKB, 0, memTotalKB)
 
-	anonKB := cgStat["anon"] / 1024
-	fileKB := cgStat["file"] / 1024
-	shmemKB := cgStat["shmem"] / 1024
+	anonKB := c.Anon / 1024
+	fileKB := c.File / 1024
+	shmemKB := c.Shmem / 1024
 	// cgroup v2 `file` includes `shmem` (tmpfs /dev/shm). Separating reclaimable
 	// file page cache from non-reclaimable shmem ensures `free` reports
 	// buff/cache = reclaimable cache and available accurately reflects headroom.
 	cachedKB := max(fileKB-shmemKB, 0)
-	sReclaimableKB := cgStat["slab_reclaimable"] / 1024
-	sUnreclaimKB := cgStat["slab_unreclaimable"] / 1024
+	sReclaimableKB := c.SlabReclaimable / 1024
+	sUnreclaimKB := c.SlabUnreclaimable / 1024
 	slabKB := sReclaimableKB + sUnreclaimKB
-	activeAnonKB := cgStat["active_anon"] / 1024
-	inactiveAnonKB := cgStat["inactive_anon"] / 1024
-	activeFileKB := cgStat["active_file"] / 1024
-	inactiveFileKB := cgStat["inactive_file"] / 1024
-	unevictableKB := cgStat["unevictable"] / 1024
-	dirtyKB := cgStat["file_dirty"] / 1024
-	writebackKB := cgStat["file_writeback"] / 1024
-	mappedKB := cgStat["file_mapped"] / 1024
-	kernelStackKB := cgStat["kernel_stack"] / 1024
-	pageTablesKB := cgStat["pagetables"] / 1024
+	activeAnonKB := c.ActiveAnon / 1024
+	inactiveAnonKB := c.InactiveAnon / 1024
+	activeFileKB := c.ActiveFile / 1024
+	inactiveFileKB := c.InactiveFile / 1024
 
 	memAvailKB := clampRange(memFreeKB+cachedKB+sReclaimableKB, memFreeKB, memTotalKB)
 
-	swapTotalKB := int64(0)
-	swapFreeKB := int64(0)
+	var swapTotalKB, swapFreeKB int64
 	if cgSwapMax > 0 {
 		swapTotalKB = cgSwapMax / 1024
 		swapUsedKB := clampRange(cgSwapCurrent/1024, 0, swapTotalKB)
 		swapFreeKB = swapTotalKB - swapUsedKB
 	}
 
-	overrides := map[string]int64{
-		"MemTotal":       memTotalKB,
-		"MemFree":        memFreeKB,
-		"MemAvailable":   memAvailKB,
-		"Buffers":        0,
-		"Cached":         cachedKB,
-		"SwapCached":     0,
-		"Active":         activeAnonKB + activeFileKB,
-		"Inactive":       inactiveAnonKB + inactiveFileKB,
-		"Active(anon)":   activeAnonKB,
-		"Inactive(anon)": inactiveAnonKB,
-		"Active(file)":   activeFileKB,
-		"Inactive(file)": inactiveFileKB,
-		"Unevictable":    unevictableKB,
-		"Mlocked":        0,
-		"SwapTotal":      swapTotalKB,
-		"SwapFree":       swapFreeKB,
-		"Dirty":          dirtyKB,
-		"Writeback":      writebackKB,
-		"AnonPages":      anonKB,
-		"Mapped":         mappedKB,
-		"Shmem":          shmemKB,
-		"KReclaimable":   sReclaimableKB,
-		"Slab":           slabKB,
-		"SReclaimable":   sReclaimableKB,
-		"SUnreclaim":     sUnreclaimKB,
-		"KernelStack":    kernelStackKB,
-		"PageTables":     pageTablesKB,
+	ov = [numMemOverrides]int64{
+		ovMemTotal:     memTotalKB,
+		ovMemFree:      memFreeKB,
+		ovMemAvailable: memAvailKB,
+		ovBuffers:      0,
+		ovCached:       cachedKB,
+		ovSwapCached:   0,
+		ovActive:       activeAnonKB + activeFileKB,
+		ovInactive:     inactiveAnonKB + inactiveFileKB,
+		ovActiveAnon:   activeAnonKB,
+		ovInactiveAnon: inactiveAnonKB,
+		ovActiveFile:   activeFileKB,
+		ovInactiveFile: inactiveFileKB,
+		ovUnevictable:  c.Unevictable / 1024,
+		ovMlocked:      0,
+		ovSwapTotal:    swapTotalKB,
+		ovSwapFree:     swapFreeKB,
+		ovDirty:        c.FileDirty / 1024,
+		ovWriteback:    c.FileWriteback / 1024,
+		ovAnonPages:    anonKB,
+		ovMapped:       c.FileMapped / 1024,
+		ovShmem:        shmemKB,
+		ovKReclaimable: sReclaimableKB,
+		ovSlab:         slabKB,
+		ovSReclaimable: sReclaimableKB,
+		ovSUnreclaim:   sUnreclaimKB,
+		ovKernelStack:  c.KernelStack / 1024,
+		ovPageTables:   c.PageTables / 1024,
+	}
+	return ov, true
+}
+
+func appendMeminfoLine(dst []byte, name string, val int64) []byte {
+	dst = append(dst, name...)
+	dst = append(dst, ':')
+	for pad := 16 - (len(name) + 1); pad > 0; pad-- {
+		dst = append(dst, ' ')
+	}
+	dst = append(dst, ' ')
+	var numBuf [24]byte
+	num := strconv.AppendInt(numBuf[:0], val, 10)
+	for pad := 7 - len(num); pad > 0; pad-- {
+		dst = append(dst, ' ')
+	}
+	dst = append(dst, num...)
+	dst = append(dst, " kB\n"...)
+	return dst
+}
+
+// RenderMeminfoFromTemplate renders /proc/meminfo using a pre-parsed template
+// and zero-alloc MemStatCounters.
+func RenderMeminfoFromTemplate(tmpl *MeminfoTemplate, cgMemMax, cgMemCurrent int64, c MemStatCounters, cgSwapMax, cgSwapCurrent int64) []byte {
+	if tmpl == nil {
+		return nil
+	}
+	ov, ok := computeMemOverrides(tmpl.HostMemTotalKB, cgMemMax, cgMemCurrent, c, cgSwapMax, cgSwapCurrent)
+	if !ok {
+		return nil
+	}
+	out := make([]byte, 0, tmpl.RawSize+64)
+	for i := range tmpl.Lines {
+		ln := &tmpl.Lines[i]
+		if ln.OverrideIdx >= 0 {
+			out = appendMeminfoLine(out, memOverrideNames[ln.OverrideIdx], ov[ln.OverrideIdx])
+		} else {
+			out = append(out, ln.StaticLine...)
+			out = append(out, '\n')
+		}
+	}
+	for _, idx := range tmpl.MissingEss {
+		out = appendMeminfoLine(out, memOverrideNames[idx], ov[idx])
+	}
+	return out
+}
+
+// RenderMeminfo synthesizes a container-scoped /proc/meminfo matching procps
+// `free`, `top`, `vmstat`, and psutil expectations using cgroup v2 counters.
+func RenderMeminfo(hostMeminfo []byte, cgMemMax, cgMemCurrent int64, cgStat map[string]int64, cgSwapMax, cgSwapCurrent int64) []byte {
+	c := MemStatCounters{
+		Anon:              cgStat["anon"],
+		File:              cgStat["file"],
+		Shmem:             cgStat["shmem"],
+		SlabReclaimable:   cgStat["slab_reclaimable"],
+		SlabUnreclaimable: cgStat["slab_unreclaimable"],
+		ActiveAnon:        cgStat["active_anon"],
+		InactiveAnon:      cgStat["inactive_anon"],
+		ActiveFile:        cgStat["active_file"],
+		InactiveFile:      cgStat["inactive_file"],
+		Unevictable:       cgStat["unevictable"],
+		FileDirty:         cgStat["file_dirty"],
+		FileWriteback:     cgStat["file_writeback"],
+		FileMapped:        cgStat["file_mapped"],
+		KernelStack:       cgStat["kernel_stack"],
+		PageTables:        cgStat["pagetables"],
+	}
+	hostMemTotalKB := parseMeminfoKB(hostMeminfo, "MemTotal")
+	ov, ok := computeMemOverrides(hostMemTotalKB, cgMemMax, cgMemCurrent, c, cgSwapMax, cgSwapCurrent)
+	if !ok {
+		return nil
 	}
 
-	var buf bytes.Buffer
-	buf.Grow(len(hostMeminfo))
-	seen := make(map[string]bool, len(overrides))
-	for line := range strings.SplitSeq(string(hostMeminfo), "\n") {
-		if line == "" {
+	out := make([]byte, 0, len(hostMeminfo)+128)
+	var seen [numMemOverrides]bool
+	rem := hostMeminfo
+	for len(rem) > 0 {
+		var line []byte
+		if nl := bytes.IndexByte(rem, '\n'); nl >= 0 {
+			line = rem[:nl]
+			rem = rem[nl+1:]
+		} else {
+			line = rem
+			rem = nil
+		}
+		if len(line) == 0 {
 			continue
 		}
-		key, _, hasColon := strings.Cut(line, ":")
-		if hasColon {
-			if val, ok := overrides[key]; ok {
-				seen[key] = true
-				fmt.Fprintf(&buf, "%-16s %7d kB\n", key+":", val)
+		if colon := bytes.IndexByte(line, ':'); colon > 0 {
+			if idx := matchMeminfoKey(line[:colon]); idx >= 0 {
+				seen[idx] = true
+				out = appendMeminfoLine(out, memOverrideNames[idx], ov[idx])
 				continue
 			}
 		}
-		buf.WriteString(line)
-		buf.WriteByte('\n')
+		out = append(out, line...)
+		out = append(out, '\n')
 	}
-	// Guarantee essential fields exist even if a minimal template omitted them.
-	for _, key := range []string{"MemTotal", "MemFree", "MemAvailable", "Buffers", "Cached", "Shmem", "SwapTotal", "SwapFree"} {
-		if !seen[key] {
-			fmt.Fprintf(&buf, "%-16s %7d kB\n", key+":", overrides[key])
+	for _, idx := range essentialMemOverrides {
+		if !seen[idx] {
+			out = appendMeminfoLine(out, memOverrideNames[idx], ov[idx])
 		}
 	}
-	return buf.Bytes()
+	return out
 }
 
 func parseMeminfoKB(raw []byte, target string) int64 {
-	prefix := target + ":"
-	for line := range strings.SplitSeq(string(raw), "\n") {
-		if !strings.HasPrefix(line, prefix) {
+	for len(raw) > 0 {
+		var line []byte
+		if nl := bytes.IndexByte(raw, '\n'); nl >= 0 {
+			line = raw[:nl]
+			raw = raw[nl+1:]
+		} else {
+			line = raw
+			raw = nil
+		}
+		if len(line) <= len(target) || line[len(target)] != ':' {
 			continue
 		}
-		fields := strings.Fields(line[len(prefix):])
-		if len(fields) == 0 {
+		if string(line[:len(target)]) != target {
+			continue
+		}
+		tok, _ := nextTokenBytes(line[len(target)+1:])
+		v, ok := parseInt64Bytes(tok)
+		if !ok {
 			return 0
 		}
-		v, _ := strconv.ParseInt(fields[0], 10, 64)
 		return v
 	}
 	return 0
@@ -315,83 +913,135 @@ func clampRange(v, lo, hi int64) int64 {
 // numbered 0..(numCPUs-1) with coherent single-socket topology fields.
 func RenderCPUInfo(hostCPUInfo []byte, numCPUs int) []byte {
 	if numCPUs < 1 {
-		return hostCPUInfo
+		return nil
 	}
-	stanzas := splitCPUInfoStanzas(string(hostCPUInfo))
-	if len(stanzas) == 0 {
-		return hostCPUInfo
+	if numCPUs > MaxVirtualCPUs {
+		numCPUs = MaxVirtualCPUs
 	}
-	template := stanzas[0]
 
-	var buf bytes.Buffer
-	for i := 0; i < numCPUs; i++ {
-		stanza := template
-		if i < len(stanzas) {
-			stanza = stanzas[i]
-		}
-		for line := range strings.SplitSeq(stanza, "\n") {
-			if line == "" {
-				continue
-			}
-			keyPart, _, ok := strings.Cut(line, ":")
-			if !ok {
-				buf.WriteString(line)
-				buf.WriteByte('\n')
-				continue
-			}
-			keyTrim := strings.TrimSpace(keyPart)
-			switch keyTrim {
-			case "processor":
-				fmt.Fprintf(&buf, "%s: %d\n", keyPart, i)
-			case "physical id":
-				fmt.Fprintf(&buf, "%s: 0\n", keyPart)
-			case "siblings", "cpu cores":
-				fmt.Fprintf(&buf, "%s: %d\n", keyPart, numCPUs)
-			case "core id", "apicid", "initial apicid":
-				fmt.Fprintf(&buf, "%s: %d\n", keyPart, i)
-			default:
-				buf.WriteString(line)
-				buf.WriteByte('\n')
-			}
-		}
-		buf.WriteByte('\n')
+	// Scan only up to numCPUs stanzas to avoid parsing 64-256 stanzas when
+	// a container only has a handful of CPUs.
+	var stanzas [][2]int
+	if numCPUs <= 16 {
+		stanzas = make([][2]int, 0, numCPUs)
+	} else {
+		stanzas = make([][2]int, 0, 16)
 	}
-	return buf.Bytes()
-}
-
-func splitCPUInfoStanzas(raw string) []string {
-	var stanzas []string
-	var cur strings.Builder
-	for line := range strings.SplitSeq(raw, "\n") {
-		if strings.TrimSpace(line) == "" {
-			if cur.Len() > 0 {
-				if strings.Contains(cur.String(), "processor") {
-					stanzas = append(stanzas, cur.String())
+	stanzaStart := -1
+	hasProc := false
+	pos := 0
+	for pos < len(hostCPUInfo) {
+		nl := bytes.IndexByte(hostCPUInfo[pos:], '\n')
+		lineStart := pos
+		var lineEnd int
+		if nl >= 0 {
+			lineEnd = pos + nl
+			pos = lineEnd + 1
+		} else {
+			lineEnd = len(hostCPUInfo)
+			pos = lineEnd
+		}
+		line := hostCPUInfo[lineStart:lineEnd]
+		if len(trimSpaceBytes(line)) == 0 {
+			if stanzaStart >= 0 {
+				if hasProc {
+					stanzas = append(stanzas, [2]int{stanzaStart, lineStart})
+					if len(stanzas) >= numCPUs {
+						break
+					}
 				}
-				cur.Reset()
+				stanzaStart = -1
+				hasProc = false
 			}
 			continue
 		}
-		cur.WriteString(line)
-		cur.WriteByte('\n')
+		if stanzaStart < 0 {
+			stanzaStart = lineStart
+		}
+		if !hasProc && bytes.Contains(line, []byte("processor")) {
+			hasProc = true
+		}
 	}
-	if cur.Len() > 0 && strings.Contains(cur.String(), "processor") {
-		stanzas = append(stanzas, cur.String())
+	if stanzaStart >= 0 && hasProc && len(stanzas) < numCPUs {
+		stanzas = append(stanzas, [2]int{stanzaStart, len(hostCPUInfo)})
 	}
-	return stanzas
+	if len(stanzas) == 0 {
+		return nil
+	}
+
+	tmpl := hostCPUInfo[stanzas[0][0]:stanzas[0][1]]
+	out := make([]byte, 0, numCPUs*(len(tmpl)+16))
+	for i := 0; i < numCPUs; i++ {
+		st := tmpl
+		if i < len(stanzas) {
+			st = hostCPUInfo[stanzas[i][0]:stanzas[i][1]]
+		}
+		rem := st
+		for len(rem) > 0 {
+			var line []byte
+			if nl := bytes.IndexByte(rem, '\n'); nl >= 0 {
+				line = rem[:nl]
+				rem = rem[nl+1:]
+			} else {
+				line = rem
+				rem = nil
+			}
+			if len(line) == 0 {
+				continue
+			}
+			colon := bytes.IndexByte(line, ':')
+			if colon < 0 {
+				out = append(out, line...)
+				out = append(out, '\n')
+				continue
+			}
+			keyPart := line[:colon]
+			keyTrim := trimSpaceBytes(keyPart)
+			switch string(keyTrim) {
+			case "processor", "core id", "apicid", "initial apicid":
+				out = append(out, keyPart...)
+				out = append(out, ':', ' ')
+				out = strconv.AppendInt(out, int64(i), 10)
+				out = append(out, '\n')
+			case "physical id":
+				out = append(out, keyPart...)
+				out = append(out, ": 0\n"...)
+			case "siblings", "cpu cores":
+				out = append(out, keyPart...)
+				out = append(out, ':', ' ')
+				out = strconv.AppendInt(out, int64(numCPUs), 10)
+				out = append(out, '\n')
+			default:
+				out = append(out, line...)
+				out = append(out, '\n')
+			}
+		}
+		out = append(out, '\n')
+	}
+	return out
 }
 
 // RenderStat synthesizes container-scoped /proc/stat with numCPUs rows whose
 // sum matches the aggregate `cpu` row, using cgroup v2 cpu.stat ticks (100Hz).
 func RenderStat(numCPUs int, cpuStat map[string]int64, uptimeSec float64, startUnix int64) []byte {
+	return RenderStatCounters(numCPUs, CPUStatCounters{
+		UserUsec:   cpuStat["user_usec"],
+		SystemUsec: cpuStat["system_usec"],
+	}, uptimeSec, startUnix)
+}
+
+// RenderStatCounters synthesizes container-scoped /proc/stat from CPUStatCounters.
+func RenderStatCounters(numCPUs int, c CPUStatCounters, uptimeSec float64, startUnix int64) []byte {
 	if numCPUs < 1 {
 		numCPUs = 1
+	} else if numCPUs > MaxVirtualCPUs {
+		numCPUs = MaxVirtualCPUs
 	}
 	if uptimeSec < 0 {
 		uptimeSec = 0
 	}
-	userTicks := uint64(max(cpuStat["user_usec"], 0)) / 10000
-	sysTicks := uint64(max(cpuStat["system_usec"], 0)) / 10000
+	userTicks := uint64(max(c.UserUsec, 0)) / 10000
+	sysTicks := uint64(max(c.SystemUsec, 0)) / 10000
 	capTicks := uint64(math.Round(uptimeSec*100.0)) * uint64(numCPUs)
 	usedTicks := userTicks + sysTicks
 	var idleTicks uint64
@@ -399,8 +1049,9 @@ func RenderStat(numCPUs int, cpuStat map[string]int64, uptimeSec float64, startU
 		idleTicks = capTicks - usedTicks
 	}
 
-	var buf bytes.Buffer
-	fmt.Fprintf(&buf, "cpu  %d 0 %d %d 0 0 0 0 0 0\n", userTicks, sysTicks, idleTicks)
+	out := make([]byte, 0, 140+numCPUs*48)
+	out = append(out, "cpu  "...)
+	out = appendStatTicks(out, userTicks, sysTicks, idleTicks)
 
 	n := uint64(numCPUs)
 	uBase, uRem := userTicks/n, userTicks%n
@@ -417,10 +1068,25 @@ func RenderStat(numCPUs int, cpuStat map[string]int64, uptimeSec float64, startU
 		if uint64(i) < iRem {
 			id++
 		}
-		fmt.Fprintf(&buf, "cpu%d %d 0 %d %d 0 0 0 0 0 0\n", i, u, s, id)
+		out = append(out, "cpu"...)
+		out = strconv.AppendInt(out, int64(i), 10)
+		out = append(out, ' ')
+		out = appendStatTicks(out, u, s, id)
 	}
-	fmt.Fprintf(&buf, "intr 0\nctxt 0\nbtime %d\nprocesses 1\nprocs_running 1\nprocs_blocked 0\nsoftirq 0 0 0 0 0 0 0 0 0 0 0\n", startUnix)
-	return buf.Bytes()
+	out = append(out, "intr 0\nctxt 0\nbtime "...)
+	out = strconv.AppendInt(out, startUnix, 10)
+	out = append(out, "\nprocesses 1\nprocs_running 1\nprocs_blocked 0\nsoftirq 0 0 0 0 0 0 0 0 0 0 0\n"...)
+	return out
+}
+
+func appendStatTicks(dst []byte, u, s, id uint64) []byte {
+	dst = strconv.AppendUint(dst, u, 10)
+	dst = append(dst, " 0 "...)
+	dst = strconv.AppendUint(dst, s, 10)
+	dst = append(dst, ' ')
+	dst = strconv.AppendUint(dst, id, 10)
+	dst = append(dst, " 0 0 0 0 0 0\n"...)
+	return dst
 }
 
 // RenderUptime formats container /proc/uptime.
@@ -430,46 +1096,159 @@ func RenderUptime(uptimeSec float64, numCPUs int, usageUsec int64) []byte {
 	}
 	if numCPUs < 1 {
 		numCPUs = 1
+	} else if numCPUs > MaxVirtualCPUs {
+		numCPUs = MaxVirtualCPUs
 	}
 	usedSec := float64(max(usageUsec, 0)) / 1e6
 	idleSec := uptimeSec*float64(numCPUs) - usedSec
 	if idleSec < 0 {
 		idleSec = 0
 	}
-	return fmt.Appendf(nil, "%.2f %.2f\n", uptimeSec, idleSec)
+	out := make([]byte, 0, 32)
+	out = strconv.AppendFloat(out, uptimeSec, 'f', 2, 64)
+	out = append(out, ' ')
+	out = strconv.AppendFloat(out, idleSec, 'f', 2, 64)
+	out = append(out, '\n')
+	return out
 }
 
 // RenderDiskstats synthesizes a container-scoped /proc/diskstats listing only
 // the block devices owned by the Pod, combining cgroup v2 io.stat counters
 // with optional exclusive-device timing metrics.
 func RenderDiskstats(devices []BlockDevice, ioStat map[string]IOStatEntry, hostDiskstats map[string]HostDiskstat) []byte {
-	var buf bytes.Buffer
+	out := make([]byte, 0, len(devices)*96)
 	for _, dev := range devices {
-		fmt.Fprintf(&buf, "%4d %7d %s %s",
-			dev.Major, dev.Minor, dev.Name,
-			RenderBlockStatLine(dev, ioStat, hostDiskstats),
-		)
+		if !IsSafeDevName(dev.Name) {
+			continue
+		}
+		var keyBuf [24]byte
+		kb := strconv.AppendUint(keyBuf[:0], uint64(dev.Major), 10)
+		kb = append(kb, ':')
+		kb = strconv.AppendUint(kb, uint64(dev.Minor), 10)
+		st := ioStat[string(kb)]
+		var timing HostDiskstat
+		if dev.Exclusive && (st.RIos > 0 || st.WIos > 0) {
+			timing = hostDiskstats[string(kb)]
+		}
+		out = appendDiskstatsHeader(out, dev.Major, dev.Minor, dev.Name)
+		out = appendBlockStatValues(out, st, timing)
 	}
-	return buf.Bytes()
+	return out
+}
+
+// RenderDiskstatsDirect renders /proc/diskstats without intermediate map allocations.
+func RenderDiskstatsDirect(devices []BlockDevice, ioRaw, hostDiskstatsRaw []byte) []byte {
+	if len(devices) == 0 {
+		return nil
+	}
+	var stackIO [8]IOStatEntry
+	var stackHS [8]HostDiskstat
+	var ioEntries []IOStatEntry
+	var hsEntries []HostDiskstat
+	if len(devices) <= len(stackIO) {
+		ioEntries = stackIO[:len(devices)]
+		hsEntries = stackHS[:len(devices)]
+	} else {
+		ioEntries = make([]IOStatEntry, len(devices))
+		hsEntries = make([]HostDiskstat, len(devices))
+	}
+	ParseIOStatForDevices(ioRaw, devices, ioEntries)
+
+	needHost := false
+	for i := range devices {
+		if devices[i].Exclusive && (ioEntries[i].RIos > 0 || ioEntries[i].WIos > 0) {
+			needHost = true
+			break
+		}
+	}
+	if needHost && len(hostDiskstatsRaw) > 0 {
+		ParseHostDiskstatsForDevices(hostDiskstatsRaw, devices, hsEntries)
+	}
+
+	out := make([]byte, 0, len(devices)*96)
+	for i, dev := range devices {
+		if !IsSafeDevName(dev.Name) {
+			continue
+		}
+		out = appendDiskstatsHeader(out, dev.Major, dev.Minor, dev.Name)
+		out = appendBlockStatValues(out, ioEntries[i], hsEntries[i])
+	}
+	return out
 }
 
 // RenderBlockStatLine formats the 17-field /sys/block/<dev>/stat line read by
 // modern sysstat `iostat` (>= 12.x) for a single Pod-owned block device.
 func RenderBlockStatLine(dev BlockDevice, ioStat map[string]IOStatEntry, hostDiskstats map[string]HostDiskstat) []byte {
-	key := fmt.Sprintf("%d:%d", dev.Major, dev.Minor)
-	st := ioStat[key]
+	var keyBuf [24]byte
+	kb := strconv.AppendUint(keyBuf[:0], uint64(dev.Major), 10)
+	kb = append(kb, ':')
+	kb = strconv.AppendUint(kb, uint64(dev.Minor), 10)
+	st := ioStat[string(kb)]
+	var timing HostDiskstat
+	if dev.Exclusive && (st.RIos > 0 || st.WIos > 0) {
+		timing = hostDiskstats[string(kb)]
+	}
+	return appendBlockStatValues(make([]byte, 0, 64), st, timing)
+}
+
+// RenderBlockStatLineDirect formats /sys/block/<dev>/stat without intermediate maps.
+func RenderBlockStatLineDirect(dev BlockDevice, ioRaw []byte, hostDiskstatsRaw []byte) []byte {
+	var devs [1]BlockDevice
+	var ioEntries [1]IOStatEntry
+	var hsEntries [1]HostDiskstat
+	devs[0] = dev
+	ParseIOStatForDevices(ioRaw, devs[:], ioEntries[:])
+	if dev.Exclusive && (ioEntries[0].RIos > 0 || ioEntries[0].WIos > 0) && len(hostDiskstatsRaw) > 0 {
+		ParseHostDiskstatsForDevices(hostDiskstatsRaw, devs[:], hsEntries[:])
+	}
+	return appendBlockStatValues(make([]byte, 0, 64), ioEntries[0], hsEntries[0])
+}
+
+func appendUintRight(dst []byte, v uint64, width int) []byte {
+	var numBuf [24]byte
+	num := strconv.AppendUint(numBuf[:0], v, 10)
+	for pad := width - len(num); pad > 0; pad-- {
+		dst = append(dst, ' ')
+	}
+	return append(dst, num...)
+}
+
+func appendDiskstatsHeader(dst []byte, maj, min uint32, name string) []byte {
+	dst = appendUintRight(dst, uint64(maj), 4)
+	dst = append(dst, ' ')
+	dst = appendUintRight(dst, uint64(min), 7)
+	dst = append(dst, ' ')
+	dst = append(dst, name...)
+	dst = append(dst, ' ')
+	return dst
+}
+
+func appendBlockStatValues(dst []byte, st IOStatEntry, timing HostDiskstat) []byte {
 	rdSectors := st.RBytes / 512
 	wrSectors := st.WBytes / 512
 	dcSectors := st.DBytes / 512
 
-	var timing HostDiskstat
-	if dev.Exclusive && (st.RIos > 0 || st.WIos > 0) {
-		timing = hostDiskstats[key]
-	}
-	return fmt.Appendf(nil, "%d 0 %d %d %d 0 %d %d %d %d %d %d 0 %d 0 0 0\n",
-		st.RIos, rdSectors, timing.RdTicks,
-		st.WIos, wrSectors, timing.WrTicks,
-		timing.IOsInProgress, timing.TotTicks, timing.RqTicks,
-		st.DIos, dcSectors,
-	)
+	dst = strconv.AppendUint(dst, st.RIos, 10)
+	dst = append(dst, " 0 "...)
+	dst = strconv.AppendUint(dst, rdSectors, 10)
+	dst = append(dst, ' ')
+	dst = strconv.AppendUint(dst, timing.RdTicks, 10)
+	dst = append(dst, ' ')
+	dst = strconv.AppendUint(dst, st.WIos, 10)
+	dst = append(dst, " 0 "...)
+	dst = strconv.AppendUint(dst, wrSectors, 10)
+	dst = append(dst, ' ')
+	dst = strconv.AppendUint(dst, timing.WrTicks, 10)
+	dst = append(dst, ' ')
+	dst = strconv.AppendUint(dst, timing.IOsInProgress, 10)
+	dst = append(dst, ' ')
+	dst = strconv.AppendUint(dst, timing.TotTicks, 10)
+	dst = append(dst, ' ')
+	dst = strconv.AppendUint(dst, timing.RqTicks, 10)
+	dst = append(dst, ' ')
+	dst = strconv.AppendUint(dst, st.DIos, 10)
+	dst = append(dst, " 0 "...)
+	dst = strconv.AppendUint(dst, dcSectors, 10)
+	dst = append(dst, " 0 0 0\n"...)
+	return dst
 }

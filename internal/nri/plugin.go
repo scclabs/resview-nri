@@ -25,6 +25,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/containerd/nri/pkg/api"
@@ -56,6 +57,27 @@ type Plugin struct {
 	HookPath    string
 	HostSysCPU  string
 	Logf        func(string, ...any)
+
+	podLocks  [64]sync.Mutex
+	storeOnce sync.Once
+	store     *fusefs.StateStore
+}
+
+func (p *Plugin) stateStore() *fusefs.StateStore {
+	p.storeOnce.Do(func() {
+		p.store = fusefs.NewStateStore(filepath.Join(p.runtimeRoot(), "state"))
+	})
+	return p.store
+}
+
+func (p *Plugin) lockPod(key string) func() {
+	var h byte
+	for i := 0; i < len(key); i++ {
+		h = h*31 + key[i]
+	}
+	mu := &p.podLocks[h&63]
+	mu.Lock()
+	return mu.Unlock
 }
 
 func (p *Plugin) hookPath() string {
@@ -106,7 +128,7 @@ func (p *Plugin) Synchronize(_ context.Context, pods []*api.PodSandbox, _ []*api
 	podsDir := filepath.Join(p.runtimeRoot(), "pods")
 	if entries, err := os.ReadDir(podsDir); err == nil {
 		for _, e := range entries {
-			if !liveKeys[e.Name()] {
+			if e.IsDir() && !liveKeys[e.Name()] {
 				_ = os.RemoveAll(filepath.Join(podsDir, e.Name()))
 			}
 		}
@@ -114,6 +136,9 @@ func (p *Plugin) Synchronize(_ context.Context, pods []*api.PodSandbox, _ []*api
 	stateDir := filepath.Join(p.runtimeRoot(), "state")
 	if entries, err := os.ReadDir(stateDir); err == nil {
 		for _, e := range entries {
+			if e.IsDir() {
+				continue
+			}
 			uid := strings.TrimSuffix(e.Name(), ".json")
 			if uid != e.Name() && !liveUIDs[uid] {
 				_ = os.Remove(filepath.Join(stateDir, e.Name()))
@@ -124,9 +149,9 @@ func (p *Plugin) Synchronize(_ context.Context, pods []*api.PodSandbox, _ []*api
 }
 
 // CreateContainer intercepts opted-in containers, prepares per-Pod static
-// sysfs/proc views and block-device mappings, and appends read-only bind mounts
-// for /proc/{meminfo,cpuinfo,stat,uptime,swaps,diskstats,partitions} and
-// /sys/{devices/system/cpu,devices/system/node,block}.
+// sysfs/proc views and block-device mappings, persists Pod state, and injects
+// an OCI CreateContainer hook (--oci-hook) that bind-mounts the virtualized
+// /proc and /sys views inside the container's mount namespace.
 func (p *Plugin) CreateContainer(_ context.Context, pod *api.PodSandbox, ctr *api.Container) (*api.ContainerAdjustment, []*api.ContainerUpdate, error) {
 	enableView := isEnabled(pod, ctr)
 	singleOOM := isSingleProcessOOM(pod, ctr)
@@ -146,10 +171,13 @@ func (p *Plugin) CreateContainer(_ context.Context, pod *api.PodSandbox, ctr *ap
 
 	numCPUs := containerCPULimit(ctr)
 	if numCPUs < 1 {
-		numCPUs = runtime.NumCPU()
+		numCPUs = min(runtime.NumCPU(), fusefs.MaxVirtualCPUs)
 	}
 
 	key := podKey(pod)
+	unlock := p.lockPod(key)
+	defer unlock()
+
 	podDir := filepath.Join(p.runtimeRoot(), "pods", key)
 	sysCPUDir := filepath.Join(podDir, "sys-cpu")
 	sysNodeDir := filepath.Join(podDir, "sys-node")
@@ -221,18 +249,26 @@ func (p *Plugin) UpdateContainer(_ context.Context, pod *api.PodSandbox, ctr *ap
 		return nil, nil
 	}
 	key := podKey(pod)
+	unlock := p.lockPod(key)
+	defer unlock()
+
 	podDir := filepath.Join(p.runtimeRoot(), "pods", key)
 	if _, err := os.Stat(podDir); err != nil {
 		return nil, nil
 	}
-	_ = WriteSysCPU(filepath.Join(podDir, "sys-cpu"), p.hostSysCPU(), numCPUs)
-	_ = WriteSysNode(filepath.Join(podDir, "sys-node"), numCPUs)
+	if err := WriteSysCPU(filepath.Join(podDir, "sys-cpu"), p.hostSysCPU(), numCPUs); err != nil {
+		return nil, fmt.Errorf("update sys-cpu for %s/%s: %w", pod.GetNamespace(), pod.GetName(), err)
+	}
+	if err := WriteSysNode(filepath.Join(podDir, "sys-node"), numCPUs); err != nil {
+		return nil, fmt.Errorf("update sys-node for %s/%s: %w", pod.GetNamespace(), pod.GetName(), err)
+	}
 
 	stateDir := filepath.Join(p.runtimeRoot(), "state")
-	store := fusefs.NewStateStore(stateDir)
-	if st, ok := store.Lookup(pod.GetUid()); ok {
+	if st, ok := p.stateStore().Lookup(pod.GetUid()); ok {
 		st.CPULimit = numCPUs
-		_ = fusefs.SavePodState(stateDir, st)
+		if err := fusefs.SavePodState(stateDir, st); err != nil {
+			return nil, fmt.Errorf("update pod state for %s/%s: %w", pod.GetNamespace(), pod.GetName(), err)
+		}
 	}
 	p.logf("Updated resource view after in-place resize pod=%s/%s container=%s cpus=%d",
 		pod.GetNamespace(), pod.GetName(), ctr.GetName(), numCPUs)
@@ -244,7 +280,11 @@ func (p *Plugin) RemovePodSandbox(_ context.Context, pod *api.PodSandbox) error 
 	if pod == nil {
 		return nil
 	}
-	_ = os.RemoveAll(filepath.Join(p.runtimeRoot(), "pods", podKey(pod)))
+	key := podKey(pod)
+	unlock := p.lockPod(key)
+	defer unlock()
+
+	_ = os.RemoveAll(filepath.Join(p.runtimeRoot(), "pods", key))
 	fusefs.DeletePodState(filepath.Join(p.runtimeRoot(), "state"), pod.GetUid())
 	return nil
 }
@@ -291,15 +331,16 @@ func cpuLimitFromLinuxResources(res *api.LinuxResources) int {
 	cpu := res.GetCpu()
 	var fromQuota int
 	if cpu.GetQuota() != nil && cpu.GetQuota().GetValue() > 0 {
-		period := int64(100000)
+		period := uint64(100000)
 		if cpu.GetPeriod() != nil && cpu.GetPeriod().GetValue() > 0 {
-			period = int64(cpu.GetPeriod().GetValue())
+			period = cpu.GetPeriod().GetValue()
 		}
-		quota := cpu.GetQuota().GetValue()
-		fromQuota = int((quota + period - 1) / period)
-		if fromQuota < 1 {
-			fromQuota = 1
+		quota := uint64(cpu.GetQuota().GetValue())
+		n := (quota-1)/period + 1
+		if n > fusefs.MaxVirtualCPUs {
+			n = fusefs.MaxVirtualCPUs
 		}
+		fromQuota = int(n)
 	}
 	var fromCpuset int
 	if cs := strings.TrimSpace(cpu.GetCpus()); cs != "" {

@@ -18,12 +18,15 @@ limitations under the License.
 // virtualizes container-scoped views for `free`, `lscpu`, `iostat`, `top`, and
 // `uptime` without hostPath volumes or privileged business Pods.
 //
-// The same static binary serves three modes:
+// The same static binary serves four modes:
 //   - default daemon: atomically installs itself to <opt-dir>/bin/resview-nri,
 //     ensures the host-detached --serve-fuse server is running (upgrading live
 //     via SCM_RIGHTS /dev/fuse handoff), and serves NRI requests on --socket-path.
-//   - --serve-fuse: detached host-level 5-file read-only FUSE v7 server serving
-//     per-caller Cgroup v2 /proc/{meminfo,cpuinfo,stat,uptime,diskstats}.
+//   - --serve-fuse: detached host-level read-only FUSE v7 server serving
+//     per-caller Cgroup v2 /proc/{meminfo,cpuinfo,stat,uptime,diskstats} and
+//     /sys/block/<dev>/stat (blockstat-vd*).
+//   - --oci-hook: OCI CreateContainer hook invoked by runc to bind-mount the
+//     per-Pod static sysfs/proc views and FUSE virtual files inside the container.
 //   - --health-check: verifies NRI socket, daemon readiness file, and FUSE health.
 package main
 
@@ -101,6 +104,7 @@ func run(args []string) int {
 		return runHealthCheck(socketPath, readyFile, runtimeRoot)
 	}
 	if ociHook {
+		//nolint:staticcheck // non-Linux stub always returns an error
 		if err := nri.RunOCIHook(os.Stdin, runtimeRoot, podKey); err != nil {
 			_, _ = fmt.Fprintf(os.Stderr, "resview-nri --oci-hook: %v\n", err)
 			return 1
@@ -109,6 +113,7 @@ func run(args []string) int {
 	}
 	if serveFuse {
 		log.SetFlags(log.LstdFlags | log.LUTC)
+		//nolint:staticcheck // non-Linux stub always returns an error
 		if err := fusefs.RunDetachedFuse(runtimeRoot, version, takeover, log.Printf); err != nil {
 			log.Printf("resview-nri --serve-fuse failed: %v", err)
 			return 1
@@ -149,10 +154,12 @@ func runDaemon(socketPath, readyFile, pluginName, pluginIdx, optDir, runtimeRoot
 	}
 	log.Printf("Installed resview-nri binary path=%s version=%s", hostBin, version)
 
+	//nolint:staticcheck // non-Linux stub always returns an error
 	if err := fusefs.EnsureSharedDir(runtimeRoot); err != nil {
 		log.Printf("Failed to prepare shared runtime root %s: %v", runtimeRoot, err)
 		return 1
 	}
+	//nolint:staticcheck // non-Linux stub always returns an error
 	if err := fusefs.EnsureFuseDaemon(hostBin, runtimeRoot, version, log.Printf); err != nil {
 		log.Printf("Failed to start detached FUSE server: %v", err)
 		return 1
@@ -239,7 +246,8 @@ func sleepOrDone(ctx context.Context, d time.Duration) bool {
 }
 
 func installSelf(dst string) error {
-	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+	dstDir := filepath.Dir(dst)
+	if err := os.MkdirAll(dstDir, 0o755); err != nil {
 		return err
 	}
 	src, err := os.Executable()
@@ -249,30 +257,41 @@ func installSelf(dst string) error {
 	if src == dst {
 		return nil
 	}
+	if srcFI, err1 := os.Stat(src); err1 == nil {
+		if dstFI, err2 := os.Stat(dst); err2 == nil && os.SameFile(srcFI, dstFI) {
+			return nil
+		}
+	}
 	in, err := os.Open(src)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = in.Close() }()
 
-	tmp := dst + ".tmp"
-	out, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o755)
+	out, err := os.CreateTemp(dstDir, filepath.Base(dst)+".tmp-*")
 	if err != nil {
 		return err
 	}
-	if _, err := io.Copy(out, in); err != nil {
+	tmpName := out.Name()
+	cleanup := func() {
 		_ = out.Close()
-		_ = os.Remove(tmp)
+		_ = os.Remove(tmpName)
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		cleanup()
+		return err
+	}
+	if err := out.Chmod(0o755); err != nil {
+		cleanup()
 		return err
 	}
 	if err := out.Sync(); err != nil {
-		_ = out.Close()
-		_ = os.Remove(tmp)
+		cleanup()
 		return err
 	}
 	if err := out.Close(); err != nil {
-		_ = os.Remove(tmp)
+		_ = os.Remove(tmpName)
 		return err
 	}
-	return os.Rename(tmp, dst)
+	return os.Rename(tmpName, dst)
 }
