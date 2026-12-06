@@ -238,9 +238,6 @@ func WriteSysCPU(dir, hostSysCPU string, numCPUs int) error {
 
 		for _, ce := range tmpl.cacheEntries {
 			cDir := filepath.Join(cpuDir, "cache", ce.name)
-			if !isNewCPU && ce.level < 3 {
-				continue
-			}
 			if isNewCPU {
 				if err := os.MkdirAll(cDir, 0o755); err != nil {
 					continue
@@ -255,7 +252,7 @@ func WriteSysCPU(dir, hostSysCPU string, numCPUs int) error {
 				cacheID = "0"
 			}
 			for k, v := range ce.files {
-				if !isNewCPU && k != "shared_cpu_list" && k != "shared_cpu_map" {
+				if !isNewCPU && k != "shared_cpu_map" && (ce.level < 3 || k != "shared_cpu_list") {
 					continue
 				}
 				switch k {

@@ -1170,8 +1170,12 @@ func RenderDiskstatsDirect(devices []BlockDevice, ioRaw, hostDiskstatsRaw []byte
 		if !IsSafeDevName(dev.Name) {
 			continue
 		}
+		var timing HostDiskstat
+		if dev.Exclusive && (ioEntries[i].RIos > 0 || ioEntries[i].WIos > 0) {
+			timing = hsEntries[i]
+		}
 		out = appendDiskstatsHeader(out, dev.Major, dev.Minor, dev.Name)
-		out = appendBlockStatValues(out, ioEntries[i], hsEntries[i])
+		out = appendBlockStatValues(out, ioEntries[i], timing)
 	}
 	return out
 }

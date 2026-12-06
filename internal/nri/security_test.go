@@ -102,3 +102,33 @@ func TestSecurityPluginConcurrentPodLifecycle(t *testing.T) {
 		t.Fatalf("RemovePodSandbox: %v", err)
 	}
 }
+
+func TestWriteSysCPUWordBoundaryResize(t *testing.T) {
+	dir := t.TempDir()
+	hostSysCPU := filepath.Join(dir, "host-cpu")
+	cache0 := filepath.Join(hostSysCPU, "cpu0", "cache", "index0")
+	if err := os.MkdirAll(cache0, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cache0, "level"), []byte("1\n"), 0o444); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cache0, "shared_cpu_map"), []byte("1\n"), 0o444); err != nil {
+		t.Fatal(err)
+	}
+
+	sysCPU := filepath.Join(dir, "sys-cpu")
+	if err := WriteSysCPU(sysCPU, hostSysCPU, 4); err != nil {
+		t.Fatalf("WriteSysCPU(4): %v", err)
+	}
+	if err := WriteSysCPU(sysCPU, hostSysCPU, 33); err != nil {
+		t.Fatalf("WriteSysCPU(33): %v", err)
+	}
+	got, err := os.ReadFile(filepath.Join(sysCPU, "cpu0", "cache", "index0", "shared_cpu_map"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "00000000,00000001\n" {
+		t.Fatalf("cpu0 L1 shared_cpu_map after resize to 33 CPUs = %q, want %q", string(got), "00000000,00000001\n")
+	}
+}

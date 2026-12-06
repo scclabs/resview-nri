@@ -144,20 +144,34 @@ func bindMountNoFollow(rootfs, relDst, src string, optional, makePrivate bool) e
 		}
 		return fmt.Errorf("resolve mount target %s under %s: %w", relDst, rootfs, err)
 	}
-	defer func() { _ = unix.Close(fd) }()
-
 	fdPath := "/proc/self/fd/" + strconv.Itoa(fd)
-	if err := unix.Mount(src, fdPath, "", unix.MS_BIND, ""); err != nil {
-		return fmt.Errorf("bind mount %s -> %s: %w", src, filepath.Join(rootfs, relDst), err)
+	bindErr := unix.Mount(src, fdPath, "", unix.MS_BIND, "")
+	_ = unix.Close(fd)
+	if bindErr != nil {
+		return fmt.Errorf("bind mount %s -> %s: %w", src, filepath.Join(rootfs, relDst), bindErr)
 	}
+
+	// Re-open after MS_BIND so the O_PATH fd points to the newly stacked
+	// vfsmount rather than the pre-mount underlying dentry.
+	postFD, err := openNoFollowUnderRoot(rootfs, relDst)
+	if err != nil {
+		return fmt.Errorf("reopen mounted target %s under %s: %w", relDst, rootfs, err)
+	}
+	defer func() { _ = unix.Close(postFD) }()
+	postFDPath := "/proc/self/fd/" + strconv.Itoa(postFD)
+
 	if makePrivate {
 		// Prevent sub-mounts beneath this bind mount from propagating back into
 		// runtimeRoot (which is MS_SHARED).
-		_ = unix.Mount("", fdPath, "", unix.MS_PRIVATE, "")
+		if err := unix.Mount("", postFDPath, "", unix.MS_PRIVATE, ""); err != nil {
+			return fmt.Errorf("make private %s: %w", filepath.Join(rootfs, relDst), err)
+		}
 	}
-	// Lock mount read-only + nosuid/nodev/noexec. Ignore EINVAL/EPERM if
-	// source mount is already read-only FUSE with stricter flags.
-	_ = unix.Mount("", fdPath, "", roFlags, "")
+	// Lock mount read-only + nosuid/nodev/noexec. Ignore EPERM only if the
+	// underlying mount in a nested userns already enforces locked flags.
+	if err := unix.Mount("", postFDPath, "", roFlags, ""); err != nil && !errors.Is(err, unix.EPERM) {
+		return fmt.Errorf("remount read-only %s: %w", filepath.Join(rootfs, relDst), err)
+	}
 	return nil
 }
 

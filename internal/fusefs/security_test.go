@@ -17,6 +17,7 @@ limitations under the License.
 package fusefs
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
 	"strings"
@@ -123,5 +124,24 @@ func TestSecurityCgroupUIDSpoofingBlocked(t *testing.T) {
 	// Non-hex forged UID must be rejected.
 	if got := ExtractPodUIDFromCgroup("/kubepods/podzzzzzzzz-zzzz-zzzz-zzzz-zzzzzzzzzzzz/ctr"); got != "" {
 		t.Fatalf("ExtractPodUIDFromCgroup accepted non-hex UID: %q", got)
+	}
+}
+
+func TestRenderDiskstatsDirectMatchesIdleDeviceGating(t *testing.T) {
+	devs := []BlockDevice{
+		{Name: "vda", MountDest: "/mnt/.devbox-rootdisk", Major: 252, Minor: 96, Sectors: 104857600, HwSectorSize: 512, Exclusive: true},
+		{Name: "vdb", MountDest: "/mnt/.devbox-docker", Major: 252, Minor: 112, Sectors: 104857600, HwSectorSize: 512, Exclusive: true},
+	}
+	ioRaw := []byte("252:96 rbytes=1048576 wbytes=0 rios=12 wios=0 dbytes=0 dios=0\n")
+	hostRaw := []byte("252 96 rbd6 12 0 2048 15 0 0 0 0 0 50 57 0 0 0 0 0 0\n252 112 rbd7 99 0 4096 88 77 0 2048 66 3 99 154 0 0 0 0 0 0\n")
+
+	want := RenderDiskstats(devs, ParseIOStat(ioRaw), ParseHostDiskstats(hostRaw))
+	got := RenderDiskstatsDirect(devs, ioRaw, hostRaw)
+	if !bytes.Equal(got, want) {
+		t.Fatalf("RenderDiskstatsDirect mismatch:\ngot:\n%s\nwant:\n%s", string(got), string(want))
+	}
+	// Idle exclusive vdb (252:112) must remain all-zeros.
+	if !strings.Contains(string(got), "252     112 vdb 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n") {
+		t.Fatalf("idle exclusive device leaked host timing:\n%s", string(got))
 	}
 }
