@@ -17,6 +17,40 @@ runtimeRoot: /run/resview-nri
 pluginName: resview-nri
 pluginIdx: "05"
 
+logLevel: info
+logFormat: text
+
+# Number of concurrent FUSE worker goroutines (clamped 1..32).
+fuseWorkers: 4
+# Disable /proc/loadavg EWMA sampling and virtualization.
+disableLoadAvg: false
+
+# Default Pod/container policy and fallback behavior (overridable via Pod annotations).
+policy:
+  defaultEnabled: false
+  includeNamespaces: []
+  excludeNamespaces:
+    - kube-system
+    - kube-public
+    - kube-node-lease
+  podLabelSelector: {}
+  defaultScope: pod
+  cpuRounding: ceil
+  cpuFallbackRequests: false
+  topologyMode: virtual
+  disabledModules: []
+
+# Block device discovery rules for /proc/diskstats, /proc/partitions, and /sys/block.
+blockDevices:
+  priorityMounts:
+    - /mnt/.devbox-rootdisk
+    - /mnt/.devbox-docker
+  ignoreMounts: []
+
+# Optional Prometheus metrics listen address (e.g. ":9402"); disabled when empty.
+metrics:
+  addr: ""
+
 priorityClassName: system-node-critical
 
 nodeSelector: {}

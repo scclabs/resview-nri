@@ -1,5 +1,15 @@
 {{- $image := printf "%s:%s" .Values.image.repository (default .Chart.AppVersion .Values.image.tag) }}
 {{- $nriDir := dir .Values.nriSocketPath }}
+{{- $metricsPort := 9402 }}
+{{- if .Values.metrics.addr }}
+{{- $lastPart := last (splitList ":" .Values.metrics.addr) }}
+{{- if regexMatch "^[0-9]+$" $lastPart }}
+{{- $parsedPort := int $lastPart }}
+{{- if gt $parsedPort 0 }}
+{{- $metricsPort = $parsedPort }}
+{{- end }}
+{{- end }}
+{{- end }}
 apiVersion: apps/v1
 kind: DaemonSet
 metadata:
@@ -19,6 +29,12 @@ spec:
     type: RollingUpdate
   template:
     metadata:
+      {{- if .Values.metrics.addr }}
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: {{ $metricsPort | quote }}
+        prometheus.io/path: "/metrics"
+      {{- end }}
       labels:
         app.kubernetes.io/name: resview-nri
         app.kubernetes.io/instance: {{ .Release.Name }}
@@ -44,6 +60,53 @@ spec:
             - --runtime-root={{ .Values.runtimeRoot }}
             - --plugin-name={{ .Values.pluginName }}
             - --plugin-idx={{ .Values.pluginIdx }}
+            - --log-level={{ .Values.logLevel }}
+            - --log-format={{ .Values.logFormat }}
+            - --fuse-workers={{ .Values.fuseWorkers }}
+            {{- if .Values.disableLoadAvg }}
+            - --disable-loadavg
+            {{- end }}
+            {{- if .Values.policy.defaultEnabled }}
+            - --default-enabled
+            {{- end }}
+            {{- with .Values.policy.includeNamespaces }}
+            - --include-namespaces={{ join "," . }}
+            {{- end }}
+            {{- with .Values.policy.excludeNamespaces }}
+            - --exclude-namespaces={{ join "," . }}
+            {{- end }}
+            {{- with .Values.policy.podLabelSelector }}
+            {{- $sel := . }}
+            {{- $pairs := list }}
+            {{- range $k := sortAlpha (keys $sel) }}
+            {{- $pairs = append $pairs (printf "%s=%v" $k (index $sel $k)) }}
+            {{- end }}
+            - --pod-label-selector={{ join "," $pairs }}
+            {{- end }}
+            - --default-scope={{ .Values.policy.defaultScope }}
+            - --cpu-rounding={{ .Values.policy.cpuRounding }}
+            {{- if .Values.policy.cpuFallbackRequests }}
+            - --cpu-fallback-requests
+            {{- end }}
+            - --topology-mode={{ .Values.policy.topologyMode }}
+            {{- with .Values.policy.disabledModules }}
+            - --disabled-modules={{ join "," . }}
+            {{- end }}
+            {{- with .Values.blockDevices.priorityMounts }}
+            - --priority-mounts={{ join "," . }}
+            {{- end }}
+            {{- with .Values.blockDevices.ignoreMounts }}
+            - --ignore-mounts={{ join "," . }}
+            {{- end }}
+            {{- if .Values.metrics.addr }}
+            - --metrics-addr={{ .Values.metrics.addr }}
+            {{- end }}
+          {{- if .Values.metrics.addr }}
+          ports:
+            - name: metrics
+              containerPort: {{ $metricsPort }}
+              protocol: TCP
+          {{- end }}
           securityContext:
             runAsUser: 0
             privileged: true
