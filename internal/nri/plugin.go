@@ -248,6 +248,7 @@ func (p *Plugin) Synchronize(_ context.Context, pods []*api.PodSandbox, containe
 	liveUIDs := make(map[string]bool, len(pods))
 	sandboxToPodKey := make(map[string]string, len(pods))
 	sandboxToPodUID := make(map[string]string, len(pods))
+	uidToPodKey := make(map[string]string, len(pods))
 
 	for _, pod := range pods {
 		if pod == nil {
@@ -260,6 +261,7 @@ func (p *Plugin) Synchronize(_ context.Context, pods []*api.PodSandbox, containe
 		}
 		if pod.GetUid() != "" {
 			liveUIDs[pod.GetUid()] = true
+			uidToPodKey[pod.GetUid()] = pk
 			if pod.GetId() != "" {
 				sandboxToPodUID[pod.GetId()] = pod.GetUid()
 			}
@@ -327,26 +329,22 @@ func (p *Plugin) Synchronize(_ context.Context, pods []*api.PodSandbox, containe
 				_ = os.Remove(filepath.Join(stateDir, e.Name()))
 				continue
 			}
-			p.reconcileLivePodState(stateDir, uid, liveCtrIDsByUID[uid])
+			p.reconcileLivePodState(stateDir, uid, uidToPodKey[uid], liveCtrIDsByUID[uid])
 		}
 	}
 	return nil, nil
 }
 
-func (p *Plugin) reconcileLivePodState(stateDir, uid string, liveCtrIDs map[string]bool) {
-	st, ok := p.stateStore().Lookup(uid)
-	if !ok || len(st.Containers) == 0 {
-		return
-	}
-	pk := st.PodKey
+func (p *Plugin) reconcileLivePodState(stateDir, uid, podKeyHint string, liveCtrIDs map[string]bool) {
+	pk := podKeyHint
 	if pk == "" {
-		return
+		pk = podKeyFromRaw(uid)
 	}
 	unlock := p.lockPod(pk)
 	defer unlock()
 
-	st, ok = p.stateStore().Lookup(uid)
-	if !ok || len(st.Containers) == 0 {
+	st, ok := p.stateStore().Lookup(uid)
+	if !ok || len(st.Containers) == 0 || st.PodKey == "" {
 		return
 	}
 	changed := false
@@ -1064,13 +1062,17 @@ func containsTrimmedString(list []string, target string) bool {
 	return false
 }
 
+func podKeyFromRaw(raw string) string {
+	sum := sha256.Sum256([]byte(raw))
+	return "p-" + hex.EncodeToString(sum[:8])
+}
+
 func podKey(pod *api.PodSandbox) string {
 	raw := pod.GetUid()
 	if raw == "" {
 		raw = pod.GetId()
 	}
-	sum := sha256.Sum256([]byte(raw))
-	return "p-" + hex.EncodeToString(sum[:8])
+	return podKeyFromRaw(raw)
 }
 
 func containerIdentifier(ctr *api.Container) string {

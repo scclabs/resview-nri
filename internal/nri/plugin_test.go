@@ -216,6 +216,83 @@ func TestWriteSysTopologyHostAndFallback(t *testing.T) {
 	assertRead(filepath.Join(emptyNode, "node0", "cpulist"), "0")
 }
 
+func TestWriteSysCPUHostToVirtualReset(t *testing.T) {
+	tmp := t.TempDir()
+	hostCPU := filepath.Join(tmp, "host-cpu")
+	hostNode := filepath.Join(tmp, "host-node")
+
+	// cpu0: virtual template source; cpu5: socket 0 core_id=5; cpu6: socket 0 die_id=1 core_id=0.
+	for _, sp := range []struct {
+		name string
+		die  string
+		core string
+		list string
+	}{
+		{name: "cpu0", die: "0", core: "0", list: "0"},
+		{name: "cpu5", die: "0", core: "5", list: "5"},
+		{name: "cpu6", die: "1", core: "0", list: "6"},
+	} {
+		topo := filepath.Join(hostCPU, sp.name, "topology")
+		if err := os.MkdirAll(topo, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for k, v := range map[string]string{
+			"physical_package_id":  "0\n",
+			"die_id":               sp.die + "\n",
+			"core_id":              sp.core + "\n",
+			"thread_siblings_list": sp.list + "\n",
+			"core_cpus_list":       sp.list + "\n",
+			"core_siblings_list":   sp.list + "\n",
+			"package_cpus_list":    sp.list + "\n",
+			"die_cpus_list":        sp.list + "\n",
+		} {
+			if err := os.WriteFile(filepath.Join(topo, k), []byte(v), 0o444); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	assertTopo := func(dir, file, want string) {
+		t.Helper()
+		raw, err := os.ReadFile(filepath.Join(dir, "cpu0", "topology", file))
+		if err != nil {
+			t.Fatalf("read %s: %v", file, err)
+		}
+		if strings.TrimSpace(string(raw)) != want {
+			t.Fatalf("%s = %q, want %q", file, strings.TrimSpace(string(raw)), want)
+		}
+	}
+
+	// Single-CPU socket 0 core_id=5 in host mode, then switch back to virtual mode.
+	sysCPU := filepath.Join(tmp, "sys-cpu")
+	sysNode := filepath.Join(tmp, "sys-node")
+	if err := WriteSysTopologyHost(sysCPU, sysNode, hostCPU, hostNode, []int{5}); err != nil {
+		t.Fatalf("WriteSysTopologyHost(cpu5): %v", err)
+	}
+	assertTopo(sysCPU, "physical_package_id", "0")
+	assertTopo(sysCPU, "core_id", "5")
+	assertTopo(sysCPU, "thread_siblings_list", "0")
+
+	if err := WriteSysCPU(sysCPU, hostCPU, 1); err != nil {
+		t.Fatalf("WriteSysCPU reset from core_id=5: %v", err)
+	}
+	assertTopo(sysCPU, "core_id", "0")
+	assertTopo(sysCPU, "die_id", "0")
+
+	// Single-CPU socket 0 die_id=1 core_id=0 in host mode, then switch back to virtual mode.
+	if err := WriteSysTopologyHost(sysCPU, sysNode, hostCPU, hostNode, []int{6}); err != nil {
+		t.Fatalf("WriteSysTopologyHost(cpu6): %v", err)
+	}
+	assertTopo(sysCPU, "die_id", "1")
+	assertTopo(sysCPU, "core_id", "0")
+
+	if err := WriteSysCPU(sysCPU, hostCPU, 1); err != nil {
+		t.Fatalf("WriteSysCPU reset from die_id=1: %v", err)
+	}
+	assertTopo(sysCPU, "die_id", "0")
+	assertTopo(sysCPU, "core_id", "0")
+}
+
 func TestPluginCreateUpdateAndRemove(t *testing.T) {
 	root := t.TempDir()
 	metrics := &PluginMetrics{}

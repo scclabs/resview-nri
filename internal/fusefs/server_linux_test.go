@@ -23,6 +23,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -377,5 +378,230 @@ func TestRotatingLogWriterAndNoFollow(t *testing.T) {
 	if f, _, err := openSecureAppendFile(symPath); err == nil {
 		_ = f.Close()
 		t.Fatalf("expected O_NOFOLLOW to reject symlink log path")
+	}
+}
+
+func TestReadCgroupCPUSetEffectiveFallback(t *testing.T) {
+	tmp := t.TempDir()
+	cgRoot := filepath.Join(tmp, "cgroup")
+	procRoot := filepath.Join(tmp, "proc")
+	stateDir := filepath.Join(tmp, "state")
+
+	podUID := "22345678-1234-1234-1234-123456789abc"
+	podRel := "/kubepods.slice/kubepods-pod22345678_1234_1234_1234_123456789abc.slice"
+	ctrRel := podRel + "/cri-containerd-ctrFallback.scope"
+
+	podDir := filepath.Join(cgRoot, strings.TrimPrefix(podRel, "/"))
+	ctrDir := filepath.Join(cgRoot, strings.TrimPrefix(ctrRel, "/"))
+	pidDir := filepath.Join(procRoot, "3001")
+	for _, d := range []string{podDir, ctrDir, pidDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if err := os.WriteFile(filepath.Join(procRoot, "cpuinfo"), []byte("processor\t: 0\nBogoMIPS\t: 100.00\nCPU architecture: 8\n\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pidDir, "cgroup"), []byte("0::"+ctrRel+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	hostCPUs := min(runtime.NumCPU(), MaxVirtualCPUs)
+	allCPUs := "0\n"
+	if hostCPUs > 1 {
+		allCPUs = fmt.Sprintf("0-%d\n", hostCPUs-1)
+	}
+	wantLimit := 2
+	if hostCPUs == 2 {
+		wantLimit = 3
+	}
+
+	for _, kv := range [][2]string{
+		{filepath.Join(podDir, "cpu.max"), "max 100000\n"},
+		{filepath.Join(podDir, "cpuset.cpus.effective"), allCPUs},
+		{filepath.Join(ctrDir, "cpu.max"), "max 100000\n"},
+		{filepath.Join(ctrDir, "cpuset.cpus"), "\n"},
+		{filepath.Join(ctrDir, "cpuset.cpus.effective"), allCPUs},
+	} {
+		if err := os.WriteFile(kv[0], []byte(kv[1]), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if err := SavePodState(stateDir, PodState{
+		PodUID:      podUID,
+		PodKey:      "p-2222333344445555",
+		ContainerID: "ctrFallback",
+		CPULimit:    wantLimit,
+		Containers: map[string]ContainerState{
+			"ctrFallback": {
+				ContainerID: "ctrFallback",
+				CPULimit:    wantLimit,
+				Scope:       ViewScopeContainer,
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := &Server{
+		StateDir:     stateDir,
+		CgroupRoot:   cgRoot,
+		Version:      "0.2.0-test",
+		store:        NewStateStore(stateDir),
+		workers:      2,
+		defaultScope: ViewScopePod,
+		procRoot:     procRoot,
+		cpuInfoByNum: make(map[int][]byte),
+	}
+
+	var scratch [8192]byte
+	if got := srv.readCgroupCPUSetFast(podDir, &scratch); got != 0 {
+		t.Fatalf("readCgroupCPUSetFast(pod absent cpuset.cpus, effective=%q) = %d, want 0", strings.TrimSpace(allCPUs), got)
+	}
+	if got := srv.readCgroupCPUSetFast(ctrDir, &scratch); got != 0 {
+		t.Fatalf("readCgroupCPUSetFast(ctr empty cpuset.cpus, effective=%q) = %d, want 0", strings.TrimSpace(allCPUs), got)
+	}
+
+	ctrState, hasState := srv.store.LookupContainer(podUID, "ctrFallback")
+	if got := srv.effectiveCPUs(ctrDir, podDir, ctrState, hasState, &scratch); got != wantLimit {
+		t.Fatalf("effectiveCPUs = %d, want fallback st.CPULimit=%d (hostCPUs=%d)", got, wantLimit, hostCPUs)
+	}
+	cpuOut, errno := srv.renderNodeForPIDWithScratch(nodeCPUInfo, 3001, &scratch)
+	if errno != 0 || strings.Count(string(cpuOut), "processor\t:") != wantLimit {
+		t.Fatalf("cpuinfo expected %d CPUs from st.CPULimit fallback, errno=%d:\n%s", wantLimit, errno, string(cpuOut))
+	}
+
+	if hostCPUs > 1 {
+		if err := os.WriteFile(filepath.Join(ctrDir, "cpuset.cpus.effective"), []byte("0\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if got := srv.readCgroupCPUSetFast(ctrDir, &scratch); got != 1 {
+			t.Fatalf("readCgroupCPUSetFast(restricted effective=0) = %d, want 1", got)
+		}
+		if got := srv.effectiveCPUs(ctrDir, podDir, ctrState, hasState, &scratch); got != 1 {
+			t.Fatalf("effectiveCPUs(restricted effective=0) = %d, want 1", got)
+		}
+	}
+
+	if err := os.WriteFile(filepath.Join(ctrDir, "cpuset.cpus.effective"), []byte(allCPUs), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ctrDir, "cpuset.cpus"), []byte("0\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := srv.readCgroupCPUSetFast(ctrDir, &scratch); got != 1 {
+		t.Fatalf("readCgroupCPUSetFast(explicit cpuset.cpus=0) = %d, want 1", got)
+	}
+	if got := srv.effectiveCPUs(ctrDir, podDir, ctrState, hasState, &scratch); got != 1 {
+		t.Fatalf("effectiveCPUs(explicit cpuset.cpus=0) = %d, want 1", got)
+	}
+}
+
+func TestSwapMaxZeroOverridesPodLimit(t *testing.T) {
+	tmp := t.TempDir()
+	cgRoot := filepath.Join(tmp, "cgroup")
+	procRoot := filepath.Join(tmp, "proc")
+	stateDir := filepath.Join(tmp, "state")
+
+	podUID := "32345678-1234-1234-1234-123456789abc"
+	podRel := "/kubepods.slice/kubepods-pod32345678_1234_1234_1234_123456789abc.slice"
+	ctrZeroRel := podRel + "/cri-containerd-ctrZero.scope"
+	ctrMaxRel := podRel + "/cri-containerd-ctrMax.scope"
+
+	podDir := filepath.Join(cgRoot, strings.TrimPrefix(podRel, "/"))
+	ctrZeroDir := filepath.Join(cgRoot, strings.TrimPrefix(ctrZeroRel, "/"))
+	ctrMaxDir := filepath.Join(cgRoot, strings.TrimPrefix(ctrMaxRel, "/"))
+	pidZeroDir := filepath.Join(procRoot, "4001")
+	pidMaxDir := filepath.Join(procRoot, "4002")
+	for _, d := range []string{podDir, ctrZeroDir, ctrMaxDir, pidZeroDir, pidMaxDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if err := os.WriteFile(filepath.Join(procRoot, "meminfo"), []byte("MemTotal:       104857600 kB\nMemFree:         80000000 kB\nMemAvailable:    90000000 kB\nBuffers:                0 kB\nCached:                 0 kB\nShmem:                  0 kB\nSwapTotal:        4194304 kB\nSwapFree:         4194304 kB\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pidZeroDir, "cgroup"), []byte("0::"+ctrZeroRel+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pidMaxDir, "cgroup"), []byte("0::"+ctrMaxRel+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	gi := int64(1024 * 1024 * 1024)
+	for _, kv := range [][2]string{
+		{filepath.Join(podDir, "memory.max"), fmt.Sprintf("%d\n", 8*gi)},
+		{filepath.Join(podDir, "memory.current"), fmt.Sprintf("%d\n", 1*gi)},
+		{filepath.Join(podDir, "memory.swap.max"), fmt.Sprintf("%d\n", 1*gi)},
+		{filepath.Join(podDir, "memory.swap.current"), fmt.Sprintf("%d\n", 256*1024*1024)},
+		{filepath.Join(ctrZeroDir, "memory.max"), fmt.Sprintf("%d\n", 4*gi)},
+		{filepath.Join(ctrZeroDir, "memory.current"), fmt.Sprintf("%d\n", 512*1024*1024)},
+		{filepath.Join(ctrZeroDir, "memory.swap.max"), "0\n"},
+		{filepath.Join(ctrZeroDir, "memory.swap.current"), "0\n"},
+		{filepath.Join(ctrMaxDir, "memory.max"), fmt.Sprintf("%d\n", 4*gi)},
+		{filepath.Join(ctrMaxDir, "memory.current"), fmt.Sprintf("%d\n", 512*1024*1024)},
+		{filepath.Join(ctrMaxDir, "memory.swap.max"), "max\n"},
+		{filepath.Join(ctrMaxDir, "memory.swap.current"), fmt.Sprintf("%d\n", 256*1024*1024)},
+	} {
+		if err := os.WriteFile(kv[0], []byte(kv[1]), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if err := SavePodState(stateDir, PodState{
+		PodUID:      podUID,
+		PodKey:      "p-3333444455556666",
+		ContainerID: "ctrZero",
+		CPULimit:    2,
+		Containers: map[string]ContainerState{
+			"ctrZero": {ContainerID: "ctrZero", CPULimit: 2, Scope: ViewScopeContainer},
+			"ctrMax":  {ContainerID: "ctrMax", CPULimit: 2, Scope: ViewScopeContainer},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := &Server{
+		StateDir:     stateDir,
+		CgroupRoot:   cgRoot,
+		Version:      "0.2.0-test",
+		store:        NewStateStore(stateDir),
+		workers:      2,
+		defaultScope: ViewScopePod,
+		procRoot:     procRoot,
+		cpuInfoByNum: make(map[int][]byte),
+	}
+
+	var scratch [8192]byte
+	memZero, errno := srv.renderNodeForPIDWithScratch(nodeMeminfo, 4001, &scratch)
+	if errno != 0 {
+		t.Fatalf("ctrZero meminfo errno = %d", errno)
+	}
+	if got := parseMeminfoKB(memZero, "SwapTotal"); got != 0 {
+		t.Fatalf("ctrZero SwapTotal = %d, want 0 when container memory.swap.max=0", got)
+	}
+	if got := parseMeminfoKB(memZero, "SwapFree"); got != 0 {
+		t.Fatalf("ctrZero SwapFree = %d, want 0", got)
+	}
+
+	swapsZero, errno := srv.renderNodeForPIDWithScratch(nodeSwaps, 4001, &scratch)
+	if errno != 0 {
+		t.Fatalf("ctrZero swaps errno = %d", errno)
+	}
+	if strings.Contains(string(swapsZero), "/dev/swap") {
+		t.Fatalf("expected no /dev/swap when container memory.swap.max=0, got:\n%s", string(swapsZero))
+	}
+
+	// Container with memory.swap.max="max" inherits pod memory.swap.max=1Gi.
+	memMax, errno := srv.renderNodeForPIDWithScratch(nodeMeminfo, 4002, &scratch)
+	if errno != 0 || parseMeminfoKB(memMax, "SwapTotal") != 1048576 {
+		t.Fatalf("ctrMax SwapTotal = %d errno=%d, want 1048576", parseMeminfoKB(memMax, "SwapTotal"), errno)
+	}
+	swapsMax, errno := srv.renderNodeForPIDWithScratch(nodeSwaps, 4002, &scratch)
+	if errno != 0 || !strings.Contains(string(swapsMax), "/dev/swap\t\t\t\tpartition\t1048576\t\t262144\t\t-2\n") {
+		t.Fatalf("ctrMax swaps mismatch errno=%d:\n%s", errno, string(swapsMax))
 	}
 }

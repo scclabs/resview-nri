@@ -550,6 +550,7 @@ func runDaemon(
 			}
 			s.Stop()
 		}
+		_ = os.Remove(cfg.readyFile)
 		if !sleepOrDone(ctx, 2*time.Second) {
 			shutdownAll()
 			return 0

@@ -21,8 +21,10 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
+	"syscall"
 )
 
 const maxStateCacheEntries = 16384
@@ -226,7 +228,7 @@ func DeletePodState(stateDir, podUID string) {
 }
 
 // StateStore lazily loads and caches PodState JSON files keyed by Pod UID,
-// reloading automatically when a file's mtime changes.
+// reloading automatically when a file's mtime, size, or device/inode changes.
 type StateStore struct {
 	dir   string
 	mu    sync.RWMutex
@@ -235,7 +237,37 @@ type StateStore struct {
 
 type cachedPodState struct {
 	mtimeNS int64
+	size    int64
+	dev     uint64
+	ino     uint64
 	state   PodState
+}
+
+func fileMeta(fi os.FileInfo) (mtimeNS, size int64, dev, ino uint64) {
+	mtimeNS = fi.ModTime().UnixNano()
+	size = fi.Size()
+	if st, ok := fi.Sys().(*syscall.Stat_t); ok && st != nil {
+		dev = uint64(st.Dev)
+		ino = uint64(st.Ino)
+	}
+	return mtimeNS, size, dev, ino
+}
+
+func cloneContainerState(cs ContainerState) ContainerState {
+	cs.BlockDevices = slices.Clone(cs.BlockDevices)
+	return cs
+}
+
+func clonePodState(st PodState) PodState {
+	st.BlockDevices = slices.Clone(st.BlockDevices)
+	if st.Containers != nil {
+		cloned := make(map[string]ContainerState, len(st.Containers))
+		for k, v := range st.Containers {
+			cloned[k] = cloneContainerState(v)
+		}
+		st.Containers = cloned
+	}
+	return st
 }
 
 // NewStateStore returns a StateStore backed by stateDir.
@@ -246,8 +278,7 @@ func NewStateStore(stateDir string) *StateStore {
 	}
 }
 
-// Lookup returns the latest PodState for podUID, reloading from disk if updated.
-func (s *StateStore) Lookup(podUID string) (PodState, bool) {
+func (s *StateStore) lookupCached(podUID string) (PodState, bool) {
 	if s == nil || !IsValidPodUID(podUID) {
 		return PodState{}, false
 	}
@@ -259,12 +290,17 @@ func (s *StateStore) Lookup(podUID string) (PodState, bool) {
 		s.mu.Unlock()
 		return PodState{}, false
 	}
-	mtime := fi.ModTime().UnixNano()
+	mtimeNS, size, dev, ino := fileMeta(fi)
 
 	s.mu.RLock()
-	if entry, ok := s.cache[podUID]; ok && entry.mtimeNS == mtime {
+	if entry, ok := s.cache[podUID]; ok &&
+		entry.mtimeNS == mtimeNS &&
+		entry.size == size &&
+		entry.dev == dev &&
+		entry.ino == ino {
+		st := entry.state
 		s.mu.RUnlock()
-		return entry.state, true
+		return st, true
 	}
 	s.mu.RUnlock()
 
@@ -286,9 +322,25 @@ func (s *StateStore) Lookup(podUID string) (PodState, bool) {
 	if len(s.cache) >= maxStateCacheEntries {
 		clear(s.cache)
 	}
-	s.cache[podUID] = cachedPodState{mtimeNS: mtime, state: st}
+	s.cache[podUID] = cachedPodState{
+		mtimeNS: mtimeNS,
+		size:    size,
+		dev:     dev,
+		ino:     ino,
+		state:   st,
+	}
 	s.mu.Unlock()
 	return st, true
+}
+
+// Lookup returns a cloned copy of the latest PodState for podUID, reloading
+// from disk if updated.
+func (s *StateStore) Lookup(podUID string) (PodState, bool) {
+	st, ok := s.lookupCached(podUID)
+	if !ok {
+		return PodState{}, false
+	}
+	return clonePodState(st), true
 }
 
 func (s *StateStore) pruneMissingLocked() {
@@ -299,24 +351,24 @@ func (s *StateStore) pruneMissingLocked() {
 	}
 }
 
-// LookupContainer returns the ContainerState for (podUID, containerID), falling
-// back to synthesizing a ContainerState from PodState top-level fields when the
-// pod uses legacy state or a DinD sibling container.
+// LookupContainer returns a cloned ContainerState for (podUID, containerID),
+// falling back to synthesizing a ContainerState from PodState top-level fields
+// when the pod uses legacy state or a DinD sibling container.
 func (s *StateStore) LookupContainer(podUID, containerID string) (ContainerState, bool) {
-	st, ok := s.Lookup(podUID)
+	st, ok := s.lookupCached(podUID)
 	if !ok {
 		return ContainerState{}, false
 	}
 	if containerID != "" {
 		if cs, exists := st.Containers[containerID]; exists {
-			return cs, true
+			return cloneContainerState(cs), true
 		}
 	}
 	return ContainerState{
 		ContainerID:  st.ContainerID,
 		StartTimeNS:  st.StartTimeNS,
 		CPULimit:     st.CPULimit,
-		BlockDevices: st.BlockDevices,
+		BlockDevices: slices.Clone(st.BlockDevices),
 	}, true
 }
 

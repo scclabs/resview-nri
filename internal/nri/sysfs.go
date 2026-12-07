@@ -247,10 +247,17 @@ func WriteSysCPU(dir, hostSysCPU string, numCPUs int) error {
 		singleMaskNL := FormatSingleCPUMask(i, numCPUs) + "\n"
 		if !isNewCPU {
 			// If previously written in host topology mode, reset all virtual topology files.
-			if rawPkg, err := os.ReadFile(filepath.Join(topoDir, "physical_package_id")); err != nil || string(rawPkg) != "0\n" {
-				isNewCPU = true
-			} else if rawSibs, err := os.ReadFile(filepath.Join(topoDir, "thread_siblings_list")); err != nil || string(rawSibs) != idxNL {
-				isNewCPU = true
+			for _, expect := range [5][2]string{
+				{"physical_package_id", "0\n"},
+				{"die_id", "0\n"},
+				{"core_id", idxNL},
+				{"thread_siblings_list", idxNL},
+				{"core_cpus_list", idxNL},
+			} {
+				if raw, err := os.ReadFile(filepath.Join(topoDir, expect[0])); err != nil || string(raw) != expect[1] {
+					isNewCPU = true
+					break
+				}
 			}
 		}
 		if isNewCPU {

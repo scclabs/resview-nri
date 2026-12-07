@@ -1260,7 +1260,7 @@ func (s *Server) renderNodeForPIDWithScratch(nodeID uint64, pid uint32, scratch 
 		}
 		memCur := s.readCgroupLimitFast(statsCg, "memory.current", scratch)
 		memStat := s.readCgroupMemStat(statsCg, scratch)
-		swapMax := minPositive64(s.readCgroupLimitFast(ctrCg, "memory.swap.max", scratch), s.readCgroupLimitFast(podCg, "memory.swap.max", scratch))
+		swapMax := s.effectiveSwapMax(ctrCg, podCg, scratch)
 		swapCur := s.readCgroupLimitFast(statsCg, "memory.swap.current", scratch)
 		out := RenderMeminfoFromTemplate(tmpl, memMax, memCur, memStat, swapMax, swapCur)
 		if out == nil {
@@ -1320,7 +1320,7 @@ func (s *Server) renderNodeForPIDWithScratch(nodeID uint64, pid uint32, scratch 
 		return RenderPressure(raw, false), 0
 
 	case nodeSwaps:
-		swapMax := minPositive64(s.readCgroupLimitFast(ctrCg, "memory.swap.max", scratch), s.readCgroupLimitFast(podCg, "memory.swap.max", scratch))
+		swapMax := s.effectiveSwapMax(ctrCg, podCg, scratch)
 		swapCur := s.readCgroupLimitFast(statsCg, "memory.swap.current", scratch)
 		return RenderSwaps(swapMax, swapCur), 0
 
@@ -1501,6 +1501,40 @@ func (s *Server) readCgroupLimitFast(dir, name string, scratch *[8192]byte) int6
 	return ParseLimitInt64(raw)
 }
 
+func (s *Server) readCgroupSwapMaxFast(dir string, scratch *[8192]byte) (val int64, limited bool) {
+	if dir == "" {
+		return 0, false
+	}
+	raw, ok := readSmallFileBuf(filepath.Join(dir, "memory.swap.max"), scratch[:])
+	if !ok {
+		return 0, false
+	}
+	tok := trimSpaceBytes(raw)
+	if len(tok) == 0 || bytes.Equal(tok, []byte("max")) {
+		return 0, false
+	}
+	v, ok := parseInt64Bytes(tok)
+	if !ok || v < 0 {
+		return 0, false
+	}
+	return v, true
+}
+
+func (s *Server) effectiveSwapMax(ctrCg, podCg string, scratch *[8192]byte) int64 {
+	ctrVal, ctrLim := s.readCgroupSwapMaxFast(ctrCg, scratch)
+	podVal, podLim := s.readCgroupSwapMaxFast(podCg, scratch)
+	switch {
+	case ctrLim && podLim:
+		return min(ctrVal, podVal)
+	case ctrLim:
+		return ctrVal
+	case podLim:
+		return podVal
+	default:
+		return 0
+	}
+}
+
 func (s *Server) readCgroupMemStat(dir string, scratch *[8192]byte) MemStatCounters {
 	if dir == "" {
 		return MemStatCounters{}
@@ -1649,11 +1683,20 @@ func (s *Server) readCgroupCPUSetFast(dir string, scratch *[8192]byte) int {
 	if dir == "" {
 		return 0
 	}
+	if raw, ok := readSmallFileBuf(filepath.Join(dir, "cpuset.cpus"), scratch[:]); ok {
+		if n := ParseCPUSetCount(raw); n > 0 {
+			return n
+		}
+	}
 	raw, ok := readSmallFileBuf(filepath.Join(dir, "cpuset.cpus.effective"), scratch[:])
 	if !ok {
 		return 0
 	}
-	return ParseCPUSetCount(raw)
+	n := ParseCPUSetCount(raw)
+	if n > 0 && n < min(runtime.NumCPU(), MaxVirtualCPUs) {
+		return n
+	}
+	return 0
 }
 
 func minPositive64(vals ...int64) int64 {
