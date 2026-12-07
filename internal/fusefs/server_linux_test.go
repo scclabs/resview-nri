@@ -1,0 +1,381 @@
+//go:build linux
+
+/*
+Copyright 2026 scclabs.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package fusefs
+
+import (
+	"fmt"
+	"net"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"golang.org/x/sys/unix"
+)
+
+func TestServerScopeOverridesAndVirtualNodes(t *testing.T) {
+	tmp := t.TempDir()
+	cgRoot := filepath.Join(tmp, "cgroup")
+	procRoot := filepath.Join(tmp, "proc")
+	stateDir := filepath.Join(tmp, "state")
+
+	podUID := "12345678-1234-1234-1234-123456789abc"
+	podRel := "/kubepods.slice/kubepods-pod12345678_1234_1234_1234_123456789abc.slice"
+	ctrARel := podRel + "/cri-containerd-ctrA.scope"
+	ctrBRel := podRel + "/cri-containerd-ctrB.scope"
+	ctrSiblingRel := podRel + "/cri-containerd-dindSibling.scope"
+
+	podDir := filepath.Join(cgRoot, strings.TrimPrefix(podRel, "/"))
+	ctrADir := filepath.Join(cgRoot, strings.TrimPrefix(ctrARel, "/"))
+	ctrBDir := filepath.Join(cgRoot, strings.TrimPrefix(ctrBRel, "/"))
+	ctrSibDir := filepath.Join(cgRoot, strings.TrimPrefix(ctrSiblingRel, "/"))
+	for _, d := range []string{podDir, ctrADir, ctrBDir, ctrSibDir, procRoot} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Host /proc templates
+	if err := os.WriteFile(filepath.Join(procRoot, "meminfo"), []byte("MemTotal:       104857600 kB\nMemFree:         80000000 kB\nMemAvailable:    90000000 kB\nBuffers:                0 kB\nCached:                 0 kB\nShmem:                  0 kB\nSwapTotal:        4194304 kB\nSwapFree:         4194304 kB\nCommitLimit:     50000000 kB\nCommitted_AS:    10000000 kB\nHugePages_Total:       16\nDirectMap4k:        100000 kB\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(procRoot, "cpuinfo"), []byte("processor\t: 0\nBogoMIPS\t: 100.00\nCPU architecture: 8\n\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Pod cgroup files (shared view)
+	writeFiles := func(dir string, files map[string]string) {
+		for k, v := range files {
+			if err := os.WriteFile(filepath.Join(dir, k), []byte(v), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	gi := int64(1024 * 1024 * 1024)
+	writeFiles(podDir, map[string]string{
+		"memory.max":          fmt.Sprintf("%d\n", 8*gi),
+		"memory.current":      fmt.Sprintf("%d\n", 2*gi),
+		"memory.stat":         "anon 1073741824\nfile 1073741824\nshmem 0\n",
+		"memory.swap.max":     fmt.Sprintf("%d\n", 1*gi),
+		"memory.swap.current": fmt.Sprintf("%d\n", 256*1024*1024),
+		"cpu.max":             "400000 100000\n",
+		"cpu.stat":            "usage_usec 500000\nuser_usec 400000\nsystem_usec 100000\n",
+		"cpu.pressure":        "some avg10=0.50 avg60=0.10 avg300=0.05 total=42\n",
+		"memory.pressure":     "some avg10=0.20 avg60=0.10 avg300=0.01 total=10\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n",
+		"io.pressure":         "invalid-garbage",
+		"pids.current":        "12\n",
+		"cgroup.threads":      "",
+	})
+	// Container A (container-scoped with overrides & floor rounding)
+	writeFiles(ctrADir, map[string]string{
+		"memory.max":      fmt.Sprintf("%d\n", 4*gi),
+		"memory.current":  fmt.Sprintf("%d\n", 1*gi),
+		"memory.stat":     "anon 536870912\nfile 0\nshmem 0\n",
+		"memory.swap.max": "0\n",
+		"cpu.max":         "250000 100000\n",
+		"cpu.stat":        "usage_usec 100000\nuser_usec 80000\nsystem_usec 20000\n",
+		"cpu.pressure":    "some avg10=1.25 avg60=0.50 avg300=0.10 total=99\n",
+		"pids.current":    "3\n",
+		"cgroup.threads":  "1001\n1002\n",
+	})
+	// Container B (container-scoped without CPUOverride -> exercises CPURoundingFloor: 250000/100000 -> 2)
+	writeFiles(ctrBDir, map[string]string{
+		"cpu.max":        "250000 100000\n",
+		"cgroup.threads": "1002\n",
+	})
+	writeFiles(ctrSibDir, map[string]string{
+		"cgroup.threads": "1003\n1004\n",
+	})
+
+	// Fake /proc/<pid> entries
+	makeProc := func(pid uint32, cgRel, statLine string) {
+		pdir := filepath.Join(procRoot, fmt.Sprintf("%d", pid))
+		if err := os.MkdirAll(pdir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(pdir, "cgroup"), []byte("0::"+cgRel+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(pdir, "stat"), []byte(statLine), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	makeProc(1001, ctrARel, "1001 (appA) R 1\n")
+	makeProc(1002, ctrBRel, "1002 (appB) S 1\n")
+	makeProc(1003, ctrSiblingRel, "1003 (sib) R 1\n")
+	makeProc(1004, ctrSiblingRel, "1004 (ioWait) D 1\n")
+	makeProc(2000, "/", "2000 (host) R 1\n")
+
+	if err := SavePodState(stateDir, PodState{
+		PodUID:      podUID,
+		PodKey:      "p-1111222233334444",
+		ContainerID: "ctrA",
+		StartTimeNS: time.Now().Add(-time.Minute).UnixNano(),
+		CPULimit:    4,
+		Containers: map[string]ContainerState{
+			"ctrA": {
+				ContainerID:      "ctrA",
+				StartTimeNS:      time.Now().Add(-30 * time.Second).UnixNano(),
+				CPULimit:         2,
+				CPUOverride:      6,
+				MemOverrideBytes: 6 * gi,
+				CPURounding:      CPURoundingFloor,
+				Scope:            ViewScopeContainer,
+			},
+			"ctrB": {
+				ContainerID: "ctrB",
+				StartTimeNS: time.Now().Add(-30 * time.Second).UnixNano(),
+				CPULimit:    2,
+				CPURounding: CPURoundingFloor,
+				Scope:       ViewScopeContainer,
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	lt := newLoadAvgTrackerWithSampler(func(cgDir string) (uint64, uint64, uint64, uint32, bool) {
+		return sampleCgroupProcessesWithProc(cgDir, procRoot)
+	}, time.Now)
+
+	srv := &Server{
+		StateDir:     stateDir,
+		CgroupRoot:   cgRoot,
+		Version:      "0.2.0-test",
+		store:        NewStateStore(stateDir),
+		workers:      4,
+		defaultScope: ViewScopePod,
+		loadTracker:  lt,
+		startedAt:    time.Now(),
+		procRoot:     procRoot,
+		cpuInfoByNum: make(map[int][]byte),
+	}
+
+	var scratch [8192]byte
+
+	// 1. Host process fails closed with EACCES and increments counters.
+	if _, errno := srv.renderNodeForPIDWithScratch(nodeMeminfo, 2000, &scratch); errno != -int32(unix.EACCES) {
+		t.Fatalf("host pid meminfo errno = %d, want %d", errno, -int32(unix.EACCES))
+	}
+
+	// 2. Container A: container-scoped with MemOverrideBytes=6Gi & CPUOverride=6.
+	memA, errno := srv.renderNodeForPIDWithScratch(nodeMeminfo, 1001, &scratch)
+	if errno != 0 {
+		t.Fatalf("ctrA meminfo errno = %d", errno)
+	}
+	if got := parseMeminfoKB(memA, "MemTotal"); got != 6*1024*1024 {
+		t.Fatalf("ctrA MemTotal = %d, want %d", got, 6*1024*1024)
+	}
+	if got := parseMeminfoKB(memA, "MemFree"); got != 5*1024*1024 {
+		t.Fatalf("ctrA MemFree = %d, want %d", got, 5*1024*1024)
+	}
+	if got := parseMeminfoKB(memA, "HugePages_Total"); got != 0 {
+		t.Fatalf("ctrA HugePages_Total = %d, want 0", got)
+	}
+
+	cpuA, errno := srv.renderNodeForPIDWithScratch(nodeCPUInfo, 1001, &scratch)
+	if errno != 0 || strings.Count(string(cpuA), "processor\t:") != 6 {
+		t.Fatalf("ctrA cpuinfo expected 6 CPUs (CPUOverride), errno=%d:\n%s", errno, string(cpuA))
+	}
+
+	// Container B: CPURoundingFloor on 250000/100000 = 2 CPUs.
+	cpuB, errno := srv.renderNodeForPIDWithScratch(nodeCPUInfo, 1002, &scratch)
+	if errno != 0 || strings.Count(string(cpuB), "processor\t:") != 2 {
+		t.Fatalf("ctrB cpuinfo expected 2 CPUs (CPURoundingFloor), errno=%d:\n%s", errno, string(cpuB))
+	}
+
+	// DinD sibling falls back to pod-level scope (ViewScopePod -> 8Gi mem, pod PSI, pod swaps).
+	memSib, errno := srv.renderNodeForPIDWithScratch(nodeMeminfo, 1003, &scratch)
+	if errno != 0 || parseMeminfoKB(memSib, "MemTotal") != 8*1024*1024 {
+		t.Fatalf("sibling MemTotal = %d errno=%d, want 8Gi", parseMeminfoKB(memSib, "MemTotal"), errno)
+	}
+	swapsSib, errno := srv.renderNodeForPIDWithScratch(nodeSwaps, 1003, &scratch)
+	if errno != 0 || !strings.Contains(string(swapsSib), "/dev/swap\t\t\t\tpartition\t1048576\t\t262144\t\t-2\n") {
+		t.Fatalf("sibling swaps mismatch (errno=%d):\n%s", errno, string(swapsSib))
+	}
+
+	// Pressure CPU (container A vs invalid io.pressure on pod).
+	pCPU, errno := srv.renderNodeForPIDWithScratch(nodePressureCPU, 1001, &scratch)
+	if errno != 0 || string(pCPU) != "some avg10=1.25 avg60=0.50 avg300=0.10 total=99\n" {
+		t.Fatalf("ctrA cpu pressure = %q errno=%d", string(pCPU), errno)
+	}
+	pIO, errno := srv.renderNodeForPIDWithScratch(nodePressureIO, 1003, &scratch)
+	if errno != 0 || string(pIO) != "some avg10=0.00 avg60=0.00 avg300=0.00 total=0\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n" {
+		t.Fatalf("sibling invalid io.pressure fallback = %q errno=%d", string(pIO), errno)
+	}
+
+	// Loadavg and Stat with live ProcCounts (including procs_blocked from LoadAvgSnapshot).
+	la, errno := srv.renderNodeForPIDWithScratch(nodeLoadavg, 1003, &scratch)
+	if errno != 0 || !strings.Contains(string(la), " 2/4 1004\n") {
+		t.Fatalf("sibling loadavg = %q errno=%d", string(la), errno)
+	}
+	stOut, errno := srv.renderNodeForPIDWithScratch(nodeStat, 1003, &scratch)
+	if errno != 0 || !strings.Contains(string(stOut), "\nprocesses 4\nprocs_running 2\nprocs_blocked 1\n") {
+		t.Fatalf("sibling stat = %q errno=%d", string(stOut), errno)
+	}
+
+	// Check ServerStatus counters (EACCES pid 2000 + ctrA + sibling = 3 meminfo requests).
+	status := srv.buildStatus()
+	if status.Workers != 4 || status.RegisteredStates != 1 || !status.LoadAvgEnabled || status.TrackedLoadAvgCgroups < 1 {
+		t.Fatalf("unexpected status summary: %+v", status)
+	}
+	if status.NodeRequests["meminfo"] != 3 || status.NodeRequests["loadavg"] != 1 {
+		t.Fatalf("unexpected NodeRequests: %+v", status.NodeRequests)
+	}
+
+	// All new virtual nodes must fail closed with -EACCES for PID 0 and host PID 2000.
+	for _, node := range []uint64{nodeLoadavg, nodePressureCPU, nodePressureMemory, nodePressureIO, nodeSwaps} {
+		for _, badPID := range []uint32{0, 2000} {
+			if data, errno := srv.renderNodeForPID(node, badPID); errno != -int32(unix.EACCES) || data != nil {
+				t.Fatalf("node=%d pid=%d got (%d, %v), want (-EACCES, nil)", node, badPID, errno, data)
+			}
+		}
+	}
+}
+
+func TestHandoffStatusAndShutdown(t *testing.T) {
+	dir := t.TempDir()
+	sockPath := filepath.Join(dir, "handoff.sock")
+	stateDir := filepath.Join(dir, "state")
+	if err := os.MkdirAll(stateDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	var pipeFDs [2]int
+	if err := unix.Pipe2(pipeFDs[:], unix.O_CLOEXEC|unix.O_NONBLOCK); err != nil {
+		t.Fatal(err)
+	}
+	var dummyFDs [2]int
+	if err := unix.Pipe2(dummyFDs[:], unix.O_CLOEXEC|unix.O_NONBLOCK); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = unix.Close(pipeFDs[0])
+		_ = unix.Close(dummyFDs[0])
+		_ = unix.Close(dummyFDs[1])
+	}()
+
+	srv := &Server{
+		MountPoint:   filepath.Join(dir, "nonexistent-mount"),
+		StateDir:     stateDir,
+		HandoffSock:  sockPath,
+		Version:      "0.2.0",
+		store:        NewStateStore(stateDir),
+		workers:      8,
+		defaultScope: ViewScopeContainer,
+		startedAt:    time.Now(),
+		fuseFD:       dummyFDs[0],
+		stopPipeR:    pipeFDs[0],
+		stopPipeW:    pipeFDs[1],
+		loopDone:     make(chan struct{}),
+		handles:      make(map[uint64]*openHandle),
+		pidHandles:   make(map[uint32]int),
+	}
+	srv.totalRequests.Store(7)
+	srv.totalErrors.Store(2)
+	srv.eaccesErrors.Store(1)
+	srv.emfileErrors.Store(1)
+	srv.nodeCounters[nodeMeminfo].Store(5)
+
+	go srv.serveLoop()
+	ln, err := listenHandoff(sockPath)
+	if err != nil {
+		srv.stopLoop()
+		t.Fatalf("listenHandoff: %v", err)
+	}
+
+	done := make(chan handoffAction, 1)
+	go func() {
+		defer func() { _ = ln.Close() }()
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				done <- handoffContinue
+				return
+			}
+			act := srv.handleHandoffConn(conn)
+			if act != handoffContinue {
+				done <- act
+				return
+			}
+		}
+	}()
+
+	if ver, ok := PingHandoff(sockPath); !ok || ver != "0.2.0" {
+		t.Fatalf("PingHandoff = (%q, %v)", ver, ok)
+	}
+	st, err := QueryStatus(sockPath)
+	if err != nil {
+		t.Fatalf("QueryStatus: %v", err)
+	}
+	if st.Version != "0.2.0" || st.Workers != 8 || st.TotalRequests != 7 || st.EACCESErrors != 1 || st.EMFILEErrors != 1 || st.NodeRequests["meminfo"] != 5 {
+		t.Fatalf("unexpected QueryStatus: %+v", st)
+	}
+
+	if err := RequestShutdown(sockPath); err != nil {
+		t.Fatalf("RequestShutdown: %v", err)
+	}
+	if act := <-done; act != handoffShutdown {
+		t.Fatalf("expected handoffShutdown, got %v", act)
+	}
+	if _, err := os.Lstat(sockPath); !os.IsNotExist(err) {
+		t.Fatalf("expected handoff.sock removed on SHUTDOWN, err=%v", err)
+	}
+	// Verify listener does not accept any longer.
+	if _, err := net.DialTimeout("unix", sockPath, 100*time.Millisecond); err == nil {
+		t.Fatalf("expected dial after shutdown to fail")
+	}
+}
+
+func TestRotatingLogWriterAndNoFollow(t *testing.T) {
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "fused.log")
+	rw, err := newRotatingLogWriter(logPath, 64, false)
+	if err != nil {
+		t.Fatalf("newRotatingLogWriter: %v", err)
+	}
+	defer func() { _ = rw.Close() }()
+
+	if _, err := rw.Write([]byte(strings.Repeat("a", 40) + "\n")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rw.Write([]byte(strings.Repeat("b", 40) + "\n")); err != nil {
+		t.Fatal(err)
+	}
+
+	fi1, err := os.Stat(logPath + ".1")
+	if err != nil || fi1.Size() != 41 {
+		t.Fatalf("expected rotated fused.log.1 size 41, got fi=%v err=%v", fi1, err)
+	}
+	fi0, err := os.Stat(logPath)
+	if err != nil || fi0.Mode().Perm() != 0o600 || fi0.Size() != 41 {
+		t.Fatalf("expected new fused.log mode 0600 size 41, got fi=%v err=%v", fi0, err)
+	}
+
+	// O_NOFOLLOW rejects symlink log target.
+	symPath := filepath.Join(dir, "sym.log")
+	if err := os.Symlink(logPath, symPath); err != nil {
+		t.Fatal(err)
+	}
+	if f, _, err := openSecureAppendFile(symPath); err == nil {
+		_ = f.Close()
+		t.Fatalf("expected O_NOFOLLOW to reject symlink log path")
+	}
+}

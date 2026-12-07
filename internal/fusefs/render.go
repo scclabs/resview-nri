@@ -19,6 +19,7 @@ package fusefs
 import (
 	"bytes"
 	"math"
+	"slices"
 	"strconv"
 )
 
@@ -62,6 +63,10 @@ type MemStatCounters struct {
 	FileMapped        int64
 	KernelStack       int64
 	PageTables        int64
+	Percpu            int64
+	AnonTHP           int64
+	ShmemTHP          int64
+	FileTHP           int64
 }
 
 // CPUStatCounters holds the cgroup v2 cpu.stat fields needed by stat/uptime.
@@ -223,6 +228,14 @@ func ParseMemStatCounters(raw []byte) MemStatCounters {
 			c.KernelStack = v
 		case "pagetables":
 			c.PageTables = v
+		case "percpu":
+			c.Percpu = v
+		case "anon_thp":
+			c.AnonTHP = v
+		case "shmem_thp":
+			c.ShmemTHP = v
+		case "file_thp":
+			c.FileTHP = v
 		}
 	}
 	return c
@@ -302,6 +315,13 @@ func ParseLimitInt64(raw []byte) int64 {
 // ParseCPUMax parses cgroup v2 cpu.max ("<quota> <period>") and returns the
 // rounded-up logical CPU count (capped at MaxVirtualCPUs), or 0 when unlimited ("max").
 func ParseCPUMax(raw []byte) int {
+	return ParseCPUMaxWithRounding(raw, CPURoundingCeil)
+}
+
+// ParseCPUMaxWithRounding parses cgroup v2 cpu.max ("<quota> <period>") using the
+// specified rounding mode (minimum 1 when quota > 0, capped at MaxVirtualCPUs),
+// or returns 0 when unlimited ("max").
+func ParseCPUMaxWithRounding(raw []byte, rounding CPURounding) int {
 	f0, rest := nextTokenBytes(raw)
 	if len(f0) == 0 || (len(f0) == 3 && f0[0] == 'm' && f0[1] == 'a' && f0[2] == 'x') {
 		return 0
@@ -312,14 +332,72 @@ func ParseCPUMax(raw []byte) int {
 	if !ok1 || !ok2 || quota <= 0 || period <= 0 {
 		return 0
 	}
-	// Avoid signed overflow on (quota + period - 1).
 	q := uint64(quota)
 	p := uint64(period)
-	n := (q-1)/p + 1
+	var n uint64
+	switch rounding {
+	case CPURoundingFloor:
+		n = q / p
+	case CPURoundingRound:
+		n = (q + p/2) / p
+	default:
+		// Avoid signed overflow on (quota + period - 1).
+		n = (q-1)/p + 1
+	}
+	if n < 1 {
+		n = 1
+	}
 	if n > MaxVirtualCPUs {
 		return MaxVirtualCPUs
 	}
 	return int(n)
+}
+
+// ParseCPUSetList parses a Linux cpulist string (e.g. "0-3,8-11") into sorted
+// unique CPU IDs, bounded by MaxVirtualCPUs.
+func ParseCPUSetList(raw []byte) []int {
+	s := trimSpaceBytes(raw)
+	if len(s) == 0 {
+		return nil
+	}
+	seen := make(map[int]struct{}, 16)
+	for len(s) > 0 && len(seen) < MaxVirtualCPUs {
+		var part []byte
+		if comma := bytes.IndexByte(s, ','); comma >= 0 {
+			part = s[:comma]
+			s = s[comma+1:]
+		} else {
+			part = s
+			s = nil
+		}
+		part = trimSpaceBytes(part)
+		if len(part) == 0 {
+			continue
+		}
+		if dash := bytes.IndexByte(part, '-'); dash >= 0 {
+			lo, ok1 := parseInt64Bytes(part[:dash])
+			hi, ok2 := parseInt64Bytes(part[dash+1:])
+			if ok1 && ok2 && lo >= 0 && hi >= lo && lo <= math.MaxInt {
+				for cpu := lo; cpu <= hi && cpu <= math.MaxInt; cpu++ {
+					seen[int(cpu)] = struct{}{}
+					if len(seen) >= MaxVirtualCPUs {
+						break
+					}
+				}
+			}
+		} else if idx, ok := parseInt64Bytes(part); ok && idx >= 0 && idx <= math.MaxInt {
+			seen[int(idx)] = struct{}{}
+		}
+	}
+	if len(seen) == 0 {
+		return nil
+	}
+	out := make([]int, 0, len(seen))
+	for cpu := range seen {
+		out = append(out, cpu)
+	}
+	slices.Sort(out)
+	return out
 }
 
 // ParseCPUSetCount counts CPUs listed in a Linux cpulist string (e.g. "0-3,8-11"),
@@ -547,42 +625,90 @@ const (
 	ovSUnreclaim
 	ovKernelStack
 	ovPageTables
+	ovNFSUnstable
+	ovBounce
+	ovWritebackTmp
+	ovCommitLimit
+	ovCommittedAS
+	ovVmallocUsed
+	ovVmallocChunk
+	ovPercpu
+	ovHardwareCorrupted
+	ovAnonHugePages
+	ovShmemHugePages
+	ovShmemPmdMapped
+	ovFileHugePages
+	ovFilePmdMapped
+	ovHugePagesTotal
+	ovHugePagesFree
+	ovHugePagesRsvd
+	ovHugePagesSurp
+	ovHugetlb
+	ovDirectMap4k
+	ovDirectMap2M
+	ovDirectMap1G
 	numMemOverrides
 )
 
 var memOverrideNames = [numMemOverrides]string{
-	ovMemTotal:     "MemTotal",
-	ovMemFree:      "MemFree",
-	ovMemAvailable: "MemAvailable",
-	ovBuffers:      "Buffers",
-	ovCached:       "Cached",
-	ovSwapCached:   "SwapCached",
-	ovActive:       "Active",
-	ovInactive:     "Inactive",
-	ovActiveAnon:   "Active(anon)",
-	ovInactiveAnon: "Inactive(anon)",
-	ovActiveFile:   "Active(file)",
-	ovInactiveFile: "Inactive(file)",
-	ovUnevictable:  "Unevictable",
-	ovMlocked:      "Mlocked",
-	ovSwapTotal:    "SwapTotal",
-	ovSwapFree:     "SwapFree",
-	ovDirty:        "Dirty",
-	ovWriteback:    "Writeback",
-	ovAnonPages:    "AnonPages",
-	ovMapped:       "Mapped",
-	ovShmem:        "Shmem",
-	ovKReclaimable: "KReclaimable",
-	ovSlab:         "Slab",
-	ovSReclaimable: "SReclaimable",
-	ovSUnreclaim:   "SUnreclaim",
-	ovKernelStack:  "KernelStack",
-	ovPageTables:   "PageTables",
+	ovMemTotal:          "MemTotal",
+	ovMemFree:           "MemFree",
+	ovMemAvailable:      "MemAvailable",
+	ovBuffers:           "Buffers",
+	ovCached:            "Cached",
+	ovSwapCached:        "SwapCached",
+	ovActive:            "Active",
+	ovInactive:          "Inactive",
+	ovActiveAnon:        "Active(anon)",
+	ovInactiveAnon:      "Inactive(anon)",
+	ovActiveFile:        "Active(file)",
+	ovInactiveFile:      "Inactive(file)",
+	ovUnevictable:       "Unevictable",
+	ovMlocked:           "Mlocked",
+	ovSwapTotal:         "SwapTotal",
+	ovSwapFree:          "SwapFree",
+	ovDirty:             "Dirty",
+	ovWriteback:         "Writeback",
+	ovAnonPages:         "AnonPages",
+	ovMapped:            "Mapped",
+	ovShmem:             "Shmem",
+	ovKReclaimable:      "KReclaimable",
+	ovSlab:              "Slab",
+	ovSReclaimable:      "SReclaimable",
+	ovSUnreclaim:        "SUnreclaim",
+	ovKernelStack:       "KernelStack",
+	ovPageTables:        "PageTables",
+	ovNFSUnstable:       "NFS_Unstable",
+	ovBounce:            "Bounce",
+	ovWritebackTmp:      "WritebackTmp",
+	ovCommitLimit:       "CommitLimit",
+	ovCommittedAS:       "Committed_AS",
+	ovVmallocUsed:       "VmallocUsed",
+	ovVmallocChunk:      "VmallocChunk",
+	ovPercpu:            "Percpu",
+	ovHardwareCorrupted: "HardwareCorrupted",
+	ovAnonHugePages:     "AnonHugePages",
+	ovShmemHugePages:    "ShmemHugePages",
+	ovShmemPmdMapped:    "ShmemPmdMapped",
+	ovFileHugePages:     "FileHugePages",
+	ovFilePmdMapped:     "FilePmdMapped",
+	ovHugePagesTotal:    "HugePages_Total",
+	ovHugePagesFree:     "HugePages_Free",
+	ovHugePagesRsvd:     "HugePages_Rsvd",
+	ovHugePagesSurp:     "HugePages_Surp",
+	ovHugetlb:           "Hugetlb",
+	ovDirectMap4k:       "DirectMap4k",
+	ovDirectMap2M:       "DirectMap2M",
+	ovDirectMap1G:       "DirectMap1G",
 }
 
 var essentialMemOverrides = [8]int{
 	ovMemTotal, ovMemFree, ovMemAvailable, ovBuffers,
 	ovCached, ovShmem, ovSwapTotal, ovSwapFree,
+}
+
+func isUnitlessMemOverride(idx int) bool {
+	return idx >= ovHugePagesTotal && idx <= ovHugePagesSurp
 }
 
 func matchMeminfoKey(key []byte) int {
@@ -641,6 +767,50 @@ func matchMeminfoKey(key []byte) int {
 		return ovKernelStack
 	case "PageTables":
 		return ovPageTables
+	case "NFS_Unstable":
+		return ovNFSUnstable
+	case "Bounce":
+		return ovBounce
+	case "WritebackTmp":
+		return ovWritebackTmp
+	case "CommitLimit":
+		return ovCommitLimit
+	case "Committed_AS":
+		return ovCommittedAS
+	case "VmallocUsed":
+		return ovVmallocUsed
+	case "VmallocChunk":
+		return ovVmallocChunk
+	case "Percpu":
+		return ovPercpu
+	case "HardwareCorrupted":
+		return ovHardwareCorrupted
+	case "AnonHugePages":
+		return ovAnonHugePages
+	case "ShmemHugePages":
+		return ovShmemHugePages
+	case "ShmemPmdMapped":
+		return ovShmemPmdMapped
+	case "FileHugePages":
+		return ovFileHugePages
+	case "FilePmdMapped":
+		return ovFilePmdMapped
+	case "HugePages_Total":
+		return ovHugePagesTotal
+	case "HugePages_Free":
+		return ovHugePagesFree
+	case "HugePages_Rsvd":
+		return ovHugePagesRsvd
+	case "HugePages_Surp":
+		return ovHugePagesSurp
+	case "Hugetlb":
+		return ovHugetlb
+	case "DirectMap4k":
+		return ovDirectMap4k
+	case "DirectMap2M":
+		return ovDirectMap2M
+	case "DirectMap1G":
+		return ovDirectMap1G
 	default:
 		return -1
 	}
@@ -740,38 +910,60 @@ func computeMemOverrides(hostMemTotalKB, cgMemMax, cgMemCurrent int64, c MemStat
 	}
 
 	ov = [numMemOverrides]int64{
-		ovMemTotal:     memTotalKB,
-		ovMemFree:      memFreeKB,
-		ovMemAvailable: memAvailKB,
-		ovBuffers:      0,
-		ovCached:       cachedKB,
-		ovSwapCached:   0,
-		ovActive:       activeAnonKB + activeFileKB,
-		ovInactive:     inactiveAnonKB + inactiveFileKB,
-		ovActiveAnon:   activeAnonKB,
-		ovInactiveAnon: inactiveAnonKB,
-		ovActiveFile:   activeFileKB,
-		ovInactiveFile: inactiveFileKB,
-		ovUnevictable:  c.Unevictable / 1024,
-		ovMlocked:      0,
-		ovSwapTotal:    swapTotalKB,
-		ovSwapFree:     swapFreeKB,
-		ovDirty:        c.FileDirty / 1024,
-		ovWriteback:    c.FileWriteback / 1024,
-		ovAnonPages:    anonKB,
-		ovMapped:       c.FileMapped / 1024,
-		ovShmem:        shmemKB,
-		ovKReclaimable: sReclaimableKB,
-		ovSlab:         slabKB,
-		ovSReclaimable: sReclaimableKB,
-		ovSUnreclaim:   sUnreclaimKB,
-		ovKernelStack:  c.KernelStack / 1024,
-		ovPageTables:   c.PageTables / 1024,
+		ovMemTotal:          memTotalKB,
+		ovMemFree:           memFreeKB,
+		ovMemAvailable:      memAvailKB,
+		ovBuffers:           0,
+		ovCached:            cachedKB,
+		ovSwapCached:        0,
+		ovActive:            activeAnonKB + activeFileKB,
+		ovInactive:          inactiveAnonKB + inactiveFileKB,
+		ovActiveAnon:        activeAnonKB,
+		ovInactiveAnon:      inactiveAnonKB,
+		ovActiveFile:        activeFileKB,
+		ovInactiveFile:      inactiveFileKB,
+		ovUnevictable:       c.Unevictable / 1024,
+		ovMlocked:           0,
+		ovSwapTotal:         swapTotalKB,
+		ovSwapFree:          swapFreeKB,
+		ovDirty:             c.FileDirty / 1024,
+		ovWriteback:         c.FileWriteback / 1024,
+		ovAnonPages:         anonKB,
+		ovMapped:            c.FileMapped / 1024,
+		ovShmem:             shmemKB,
+		ovKReclaimable:      sReclaimableKB,
+		ovSlab:              slabKB,
+		ovSReclaimable:      sReclaimableKB,
+		ovSUnreclaim:        sUnreclaimKB,
+		ovKernelStack:       c.KernelStack / 1024,
+		ovPageTables:        c.PageTables / 1024,
+		ovNFSUnstable:       0,
+		ovBounce:            0,
+		ovWritebackTmp:      0,
+		ovCommitLimit:       memTotalKB + swapTotalKB,
+		ovCommittedAS:       currentKB,
+		ovVmallocUsed:       0,
+		ovVmallocChunk:      0,
+		ovPercpu:            c.Percpu / 1024,
+		ovHardwareCorrupted: 0,
+		ovAnonHugePages:     c.AnonTHP / 1024,
+		ovShmemHugePages:    c.ShmemTHP / 1024,
+		ovShmemPmdMapped:    0,
+		ovFileHugePages:     c.FileTHP / 1024,
+		ovFilePmdMapped:     0,
+		ovHugePagesTotal:    0,
+		ovHugePagesFree:     0,
+		ovHugePagesRsvd:     0,
+		ovHugePagesSurp:     0,
+		ovHugetlb:           0,
+		ovDirectMap4k:       memTotalKB,
+		ovDirectMap2M:       0,
+		ovDirectMap1G:       0,
 	}
 	return ov, true
 }
 
-func appendMeminfoLine(dst []byte, name string, val int64) []byte {
+func appendMeminfoPrefix(dst []byte, name string, val int64) []byte {
 	dst = append(dst, name...)
 	dst = append(dst, ':')
 	for pad := 16 - (len(name) + 1); pad > 0; pad-- {
@@ -783,9 +975,24 @@ func appendMeminfoLine(dst []byte, name string, val int64) []byte {
 	for pad := 7 - len(num); pad > 0; pad-- {
 		dst = append(dst, ' ')
 	}
-	dst = append(dst, num...)
-	dst = append(dst, " kB\n"...)
-	return dst
+	return append(dst, num...)
+}
+
+func appendMeminfoLine(dst []byte, name string, val int64) []byte {
+	dst = appendMeminfoPrefix(dst, name, val)
+	return append(dst, " kB\n"...)
+}
+
+func appendMeminfoCountLine(dst []byte, name string, val int64) []byte {
+	dst = appendMeminfoPrefix(dst, name, val)
+	return append(dst, '\n')
+}
+
+func appendMeminfoOverride(dst []byte, idx int, val int64) []byte {
+	if isUnitlessMemOverride(idx) {
+		return appendMeminfoCountLine(dst, memOverrideNames[idx], val)
+	}
+	return appendMeminfoLine(dst, memOverrideNames[idx], val)
 }
 
 // RenderMeminfoFromTemplate renders /proc/meminfo using a pre-parsed template
@@ -802,14 +1009,14 @@ func RenderMeminfoFromTemplate(tmpl *MeminfoTemplate, cgMemMax, cgMemCurrent int
 	for i := range tmpl.Lines {
 		ln := &tmpl.Lines[i]
 		if ln.OverrideIdx >= 0 {
-			out = appendMeminfoLine(out, memOverrideNames[ln.OverrideIdx], ov[ln.OverrideIdx])
+			out = appendMeminfoOverride(out, ln.OverrideIdx, ov[ln.OverrideIdx])
 		} else {
 			out = append(out, ln.StaticLine...)
 			out = append(out, '\n')
 		}
 	}
 	for _, idx := range tmpl.MissingEss {
-		out = appendMeminfoLine(out, memOverrideNames[idx], ov[idx])
+		out = appendMeminfoOverride(out, idx, ov[idx])
 	}
 	return out
 }
@@ -833,6 +1040,10 @@ func RenderMeminfo(hostMeminfo []byte, cgMemMax, cgMemCurrent int64, cgStat map[
 		FileMapped:        cgStat["file_mapped"],
 		KernelStack:       cgStat["kernel_stack"],
 		PageTables:        cgStat["pagetables"],
+		Percpu:            cgStat["percpu"],
+		AnonTHP:           cgStat["anon_thp"],
+		ShmemTHP:          cgStat["shmem_thp"],
+		FileTHP:           cgStat["file_thp"],
 	}
 	hostMemTotalKB := parseMeminfoKB(hostMeminfo, "MemTotal")
 	ov, ok := computeMemOverrides(hostMemTotalKB, cgMemMax, cgMemCurrent, c, cgSwapMax, cgSwapCurrent)
@@ -858,7 +1069,7 @@ func RenderMeminfo(hostMeminfo []byte, cgMemMax, cgMemCurrent int64, cgStat map[
 		if colon := bytes.IndexByte(line, ':'); colon > 0 {
 			if idx := matchMeminfoKey(line[:colon]); idx >= 0 {
 				seen[idx] = true
-				out = appendMeminfoLine(out, memOverrideNames[idx], ov[idx])
+				out = appendMeminfoOverride(out, idx, ov[idx])
 				continue
 			}
 		}
@@ -867,7 +1078,7 @@ func RenderMeminfo(hostMeminfo []byte, cgMemMax, cgMemCurrent int64, cgStat map[
 	}
 	for _, idx := range essentialMemOverrides {
 		if !seen[idx] {
-			out = appendMeminfoLine(out, memOverrideNames[idx], ov[idx])
+			out = appendMeminfoOverride(out, idx, ov[idx])
 		}
 	}
 	return out
@@ -958,8 +1169,10 @@ func RenderCPUInfo(hostCPUInfo []byte, numCPUs int) []byte {
 		if stanzaStart < 0 {
 			stanzaStart = lineStart
 		}
-		if !hasProc && bytes.Contains(line, []byte("processor")) {
-			hasProc = true
+		if !hasProc {
+			if colon := bytes.IndexByte(line, ':'); colon > 0 && bytes.Equal(trimSpaceBytes(line[:colon]), []byte("processor")) {
+				hasProc = true
+			}
 		}
 	}
 	if stanzaStart >= 0 && hasProc && len(stanzas) < numCPUs {
@@ -1021,6 +1234,13 @@ func RenderCPUInfo(hostCPUInfo []byte, numCPUs int) []byte {
 	return out
 }
 
+// ProcCounts holds process/thread summary counters for /proc/stat.
+type ProcCounts struct {
+	Processes    uint64
+	ProcsRunning uint64
+	ProcsBlocked uint64
+}
+
 // RenderStat synthesizes container-scoped /proc/stat with numCPUs rows whose
 // sum matches the aggregate `cpu` row, using cgroup v2 cpu.stat ticks (100Hz).
 func RenderStat(numCPUs int, cpuStat map[string]int64, uptimeSec float64, startUnix int64) []byte {
@@ -1032,6 +1252,16 @@ func RenderStat(numCPUs int, cpuStat map[string]int64, uptimeSec float64, startU
 
 // RenderStatCounters synthesizes container-scoped /proc/stat from CPUStatCounters.
 func RenderStatCounters(numCPUs int, c CPUStatCounters, uptimeSec float64, startUnix int64) []byte {
+	return RenderStatCountersWithProcs(numCPUs, c, uptimeSec, startUnix, ProcCounts{
+		Processes:    1,
+		ProcsRunning: 1,
+		ProcsBlocked: 0,
+	})
+}
+
+// RenderStatCountersWithProcs synthesizes container-scoped /proc/stat from
+// CPUStatCounters and live process counts.
+func RenderStatCountersWithProcs(numCPUs int, c CPUStatCounters, uptimeSec float64, startUnix int64, procs ProcCounts) []byte {
 	if numCPUs < 1 {
 		numCPUs = 1
 	} else if numCPUs > MaxVirtualCPUs {
@@ -1075,7 +1305,13 @@ func RenderStatCounters(numCPUs int, c CPUStatCounters, uptimeSec float64, start
 	}
 	out = append(out, "intr 0\nctxt 0\nbtime "...)
 	out = strconv.AppendInt(out, startUnix, 10)
-	out = append(out, "\nprocesses 1\nprocs_running 1\nprocs_blocked 0\nsoftirq 0 0 0 0 0 0 0 0 0 0 0\n"...)
+	out = append(out, "\nprocesses "...)
+	out = strconv.AppendUint(out, procs.Processes, 10)
+	out = append(out, "\nprocs_running "...)
+	out = strconv.AppendUint(out, procs.ProcsRunning, 10)
+	out = append(out, "\nprocs_blocked "...)
+	out = strconv.AppendUint(out, procs.ProcsBlocked, 10)
+	out = append(out, "\nsoftirq 0 0 0 0 0 0 0 0 0 0 0\n"...)
 	return out
 }
 
@@ -1110,6 +1346,67 @@ func RenderUptime(uptimeSec float64, numCPUs int, usageUsec int64) []byte {
 	out = strconv.AppendFloat(out, idleSec, 'f', 2, 64)
 	out = append(out, '\n')
 	return out
+}
+
+// RenderSwaps renders container-scoped /proc/swaps from cgroup v2 memory.swap.{max,current}.
+func RenderSwaps(swapMax, swapCurrent int64) []byte {
+	const header = "Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n"
+	if swapMax <= 0 {
+		return []byte(header)
+	}
+	sizeKB := swapMax / 1024
+	usedKB := clampRange(swapCurrent/1024, 0, sizeKB)
+	out := make([]byte, 0, len(header)+64)
+	out = append(out, header...)
+	out = append(out, "/dev/swap\t\t\t\tpartition\t"...)
+	out = strconv.AppendInt(out, sizeKB, 10)
+	out = append(out, "\t\t"...)
+	out = strconv.AppendInt(out, usedKB, 10)
+	out = append(out, "\t\t-2\n"...)
+	return out
+}
+
+// RenderLoadAvg formats container-scoped /proc/loadavg.
+func RenderLoadAvg(load1, load5, load15 float64, running, total uint64, lastPID uint32) []byte {
+	if load1 < 0 || math.IsNaN(load1) || math.IsInf(load1, 0) {
+		load1 = 0
+	}
+	if load5 < 0 || math.IsNaN(load5) || math.IsInf(load5, 0) {
+		load5 = 0
+	}
+	if load15 < 0 || math.IsNaN(load15) || math.IsInf(load15, 0) {
+		load15 = 0
+	}
+	out := make([]byte, 0, 48)
+	out = strconv.AppendFloat(out, load1, 'f', 2, 64)
+	out = append(out, ' ')
+	out = strconv.AppendFloat(out, load5, 'f', 2, 64)
+	out = append(out, ' ')
+	out = strconv.AppendFloat(out, load15, 'f', 2, 64)
+	out = append(out, ' ')
+	out = strconv.AppendUint(out, running, 10)
+	out = append(out, '/')
+	out = strconv.AppendUint(out, total, 10)
+	out = append(out, ' ')
+	out = strconv.AppendUint(out, uint64(lastPID), 10)
+	out = append(out, '\n')
+	return out
+}
+
+// RenderPressure renders container-scoped /proc/pressure/{cpu,memory,io} from
+// cgroup v2 PSI bytes, returning safe zero PSI lines if empty or invalid.
+func RenderPressure(cgPressureRaw []byte, isCPU bool) []byte {
+	trimmed := trimSpaceBytes(cgPressureRaw)
+	if len(trimmed) > 0 && bytes.HasPrefix(trimmed, []byte("some ")) {
+		out := make([]byte, len(trimmed)+1)
+		copy(out, trimmed)
+		out[len(trimmed)] = '\n'
+		return out
+	}
+	if isCPU {
+		return []byte("some avg10=0.00 avg60=0.00 avg300=0.00 total=0\n")
+	}
+	return []byte("some avg10=0.00 avg60=0.00 avg300=0.00 total=0\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n")
 }
 
 // RenderDiskstats synthesizes a container-scoped /proc/diskstats listing only

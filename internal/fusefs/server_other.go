@@ -20,17 +20,49 @@ package fusefs
 
 import "errors"
 
+var errFuseLinuxOnly = errors.New("resview-nri FUSE server is supported on Linux only")
+
 // EnsureFuseDaemon is Linux-only.
 func EnsureFuseDaemon(string, string, string, func(string, ...any)) error {
-	return errors.New("resview-nri FUSE server is supported on Linux only")
+	return errFuseLinuxOnly
+}
+
+// EnsureFuseDaemonWithOptions is Linux-only.
+func EnsureFuseDaemonWithOptions(string, string, string, FuseOptions, func(string, ...any)) error {
+	return errFuseLinuxOnly
 }
 
 // RunDetachedFuse is Linux-only.
 func RunDetachedFuse(string, string, bool, func(string, ...any)) error {
-	return errors.New("resview-nri FUSE server is supported on Linux only")
+	return errFuseLinuxOnly
+}
+
+// RunDetachedFuseWithOptions is Linux-only.
+func RunDetachedFuseWithOptions(string, string, bool, FuseOptions, func(string, ...any)) error {
+	return errFuseLinuxOnly
 }
 
 // EnsureSharedDir is Linux-only.
 func EnsureSharedDir(string) error {
 	return errors.New("resview-nri is supported on Linux only")
+}
+
+// PingHandoff is Linux-only.
+func PingHandoff(string) (string, bool) {
+	return "", false
+}
+
+// QueryStatus is Linux-only.
+func QueryStatus(string) (*ServerStatus, error) {
+	return nil, errFuseLinuxOnly
+}
+
+// RequestShutdown is Linux-only.
+func RequestShutdown(string) error {
+	return errFuseLinuxOnly
+}
+
+// CleanupRuntime is Linux-only.
+func CleanupRuntime(string, string, bool, func(string, ...any)) error {
+	return errFuseLinuxOnly
 }
