@@ -18,6 +18,7 @@ package fusefs
 
 import (
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -150,5 +151,208 @@ func TestParseCPUMaxAndCPUSet(t *testing.T) {
 	}
 	if got := ParseCPUSetCount([]byte("0-3,8-11\n")); got != 8 {
 		t.Fatalf("ParseCPUSetCount = %d, want 8", got)
+	}
+}
+
+func TestParseCPUMaxWithRoundingAndCPUSetList(t *testing.T) {
+	cases := []struct {
+		raw      string
+		rounding CPURounding
+		want     int
+	}{
+		{"250000 100000\n", CPURoundingCeil, 3},
+		{"250000 100000\n", CPURoundingRound, 3},
+		{"250000 100000\n", CPURoundingFloor, 2},
+		{"240000 100000\n", CPURoundingRound, 2},
+		{"260000 100000\n", CPURoundingRound, 3},
+		{"50000 100000\n", CPURoundingFloor, 1},
+		{"10000 100000\n", CPURoundingRound, 1},
+		{"max 100000\n", CPURoundingFloor, 0},
+		{"99999999900000 100000\n", CPURoundingFloor, MaxVirtualCPUs},
+	}
+	for _, tc := range cases {
+		if got := ParseCPUMaxWithRounding([]byte(tc.raw), tc.rounding); got != tc.want {
+			t.Fatalf("ParseCPUMaxWithRounding(%q, %q) = %d, want %d", tc.raw, tc.rounding, got, tc.want)
+		}
+	}
+
+	gotList := ParseCPUSetList([]byte("8-10, 2, 0-3, 2, 9\n"))
+	wantList := []int{0, 1, 2, 3, 8, 9, 10}
+	if !slices.Equal(gotList, wantList) {
+		t.Fatalf("ParseCPUSetList = %v, want %v", gotList, wantList)
+	}
+	if got := ParseCPUSetList([]byte("  \n")); len(got) != 0 {
+		t.Fatalf("ParseCPUSetList empty = %v, want empty", got)
+	}
+	if got := ParseCPUSetList([]byte("0-20000\n")); len(got) != MaxVirtualCPUs {
+		t.Fatalf("ParseCPUSetList cap len = %d, want %d", len(got), MaxVirtualCPUs)
+	}
+}
+
+func TestRenderMeminfoNoHostLeaks(t *testing.T) {
+	host := []byte(`MemTotal:       1056692016 kB
+MemFree:        812345600 kB
+MemAvailable:   923456780 kB
+Buffers:          204800 kB
+Cached:         104857600 kB
+SwapCached:        12345 kB
+SwapTotal:        8388608 kB
+SwapFree:         4194304 kB
+NFS_Unstable:         999 kB
+Bounce:               888 kB
+WritebackTmp:         777 kB
+CommitLimit:    536734616 kB
+Committed_AS:    80000000 kB
+VmallocTotal:   34359738367 kB
+VmallocUsed:       500000 kB
+VmallocChunk:       12345 kB
+Percpu:            999999 kB
+HardwareCorrupted:   4096 kB
+AnonHugePages:    2048000 kB
+ShmemHugePages:    512000 kB
+ShmemPmdMapped:    256000 kB
+FileHugePages:     128000 kB
+FilePmdMapped:      64000 kB
+HugePages_Total:       64
+HugePages_Free:        32
+HugePages_Rsvd:         4
+HugePages_Surp:         2
+Hugepagesize:        2048 kB
+Hugetlb:           131072 kB
+DirectMap4k:       500000 kB
+DirectMap2M:     20000000 kB
+DirectMap1G:    1048576000 kB
+`)
+	gi := int64(1024 * 1024 * 1024)
+	mi := int64(1024 * 1024)
+	statRaw := []byte("anon 2147483648\nfile 4294967296\nshmem 1073741824\npercpu 8388608\nanon_thp 16777216\nshmem_thp 4194304\nfile_thp 2097152\n")
+	counters := ParseMemStatCounters(statRaw)
+	if counters.Percpu != 8*mi || counters.AnonTHP != 16*mi || counters.ShmemTHP != 4*mi || counters.FileTHP != 2*mi {
+		t.Fatalf("ParseMemStatCounters THP/Percpu mismatch: %+v", counters)
+	}
+	cgStat := ParseKeyValueInt64(statRaw)
+
+	tmpl := ParseMeminfoTemplate(host)
+	outTmpl := string(RenderMeminfoFromTemplate(tmpl, 8*gi, 3*gi, counters, 2*gi, gi/2))
+	outDirect := string(RenderMeminfo(host, 8*gi, 3*gi, cgStat, 2*gi, gi/2))
+	if outTmpl != outDirect {
+		t.Fatalf("template output != direct output:\n--- tmpl ---\n%s\n--- direct ---\n%s", outTmpl, outDirect)
+	}
+
+	checks := map[string]int64{
+		"MemTotal":          8 * 1024 * 1024,
+		"SwapTotal":         2 * 1024 * 1024,
+		"CommitLimit":       10 * 1024 * 1024,
+		"Committed_AS":      3 * 1024 * 1024,
+		"VmallocUsed":       0,
+		"VmallocChunk":      0,
+		"NFS_Unstable":      0,
+		"Bounce":            0,
+		"WritebackTmp":      0,
+		"Percpu":            8 * 1024,
+		"HardwareCorrupted": 0,
+		"AnonHugePages":     16 * 1024,
+		"ShmemHugePages":    4 * 1024,
+		"ShmemPmdMapped":    0,
+		"FileHugePages":     2 * 1024,
+		"FilePmdMapped":     0,
+		"HugePages_Total":   0,
+		"HugePages_Free":    0,
+		"HugePages_Rsvd":    0,
+		"HugePages_Surp":    0,
+		"Hugetlb":           0,
+		"DirectMap4k":       8 * 1024 * 1024,
+		"DirectMap2M":       0,
+		"DirectMap1G":       0,
+	}
+	for k, want := range checks {
+		if got := parseMeminfoKB([]byte(outTmpl), k); got != want {
+			t.Fatalf("%s = %d, want %d\nfull:\n%s", k, got, want, outTmpl)
+		}
+	}
+
+	// Verify unitless HugePages_* lines do NOT carry a " kB" suffix.
+	for _, line := range strings.Split(outTmpl, "\n") {
+		if strings.HasPrefix(line, "HugePages_") && strings.Contains(line, "kB") {
+			t.Fatalf("unitless field unexpectedly has kB suffix: %q", line)
+		}
+	}
+}
+
+func TestRenderCPUInfoARM64(t *testing.T) {
+	arm64CPU := []byte(`processor	: 0
+BogoMIPS	: 100.00
+Features	: fp asimd evtstrm aes pmull sha1 sha2 crc32 atomics
+CPU implementer	: 0x41
+CPU architecture: 8
+CPU variant	: 0x0
+CPU part	: 0xd40
+CPU revision	: 1
+
+processor	: 1
+BogoMIPS	: 100.00
+Features	: fp asimd evtstrm aes pmull sha1 sha2 crc32 atomics
+CPU implementer	: 0x41
+CPU architecture: 8
+CPU variant	: 0x0
+CPU part	: 0xd40
+CPU revision	: 1
+
+Hardware	: Generic ARM64
+Revision	: 0000
+`)
+	// Scale up from 2 host stanzas to 4 virtual CPUs and ensure trailing Hardware footer is ignored.
+	out4 := string(RenderCPUInfo(arm64CPU, 4))
+	if strings.Count(out4, "processor\t:") != 4 {
+		t.Fatalf("expected 4 ARM64 processors, got:\n%s", out4)
+	}
+	if !strings.Contains(out4, "processor\t: 3\n") || !strings.Contains(out4, "CPU architecture: 8\n") || !strings.Contains(out4, "CPU part\t: 0xd40\n") {
+		t.Fatalf("unexpected ARM64 cpuinfo:\n%s", out4)
+	}
+	if strings.Contains(out4, "Hardware") {
+		t.Fatalf("non-processor trailer stanza leaked into cpuinfo:\n%s", out4)
+	}
+
+	// Scale down to 1 CPU.
+	out1 := string(RenderCPUInfo(arm64CPU, 1))
+	if strings.Count(out1, "processor\t:") != 1 || strings.Contains(out1, "processor\t: 1") {
+		t.Fatalf("expected 1 ARM64 processor, got:\n%s", out1)
+	}
+}
+
+func TestRenderStatProcsSwapsLoadAvgPressure(t *testing.T) {
+	stat := string(RenderStatCountersWithProcs(2, CPUStatCounters{UserUsec: 100000, SystemUsec: 50000}, 10.0, 1700000000, ProcCounts{
+		Processes:    42,
+		ProcsRunning: 3,
+		ProcsBlocked: 1,
+	}))
+	if !strings.Contains(stat, "\nprocesses 42\nprocs_running 3\nprocs_blocked 1\n") {
+		t.Fatalf("unexpected ProcCounts in stat:\n%s", stat)
+	}
+
+	if got := string(RenderSwaps(0, 0)); got != "Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n" {
+		t.Fatalf("RenderSwaps(0,0) = %q", got)
+	}
+	gotSwap := string(RenderSwaps(1024*1024*1024, 256*1024*1024))
+	wantSwap := "Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n/dev/swap\t\t\t\tpartition\t1048576\t\t262144\t\t-2\n"
+	if gotSwap != wantSwap {
+		t.Fatalf("RenderSwaps = %q, want %q", gotSwap, wantSwap)
+	}
+
+	gotLA := string(RenderLoadAvg(1.256, 0.5, 0.123, 2, 18, 4321))
+	if gotLA != "1.26 0.50 0.12 2/18 4321\n" {
+		t.Fatalf("RenderLoadAvg = %q", gotLA)
+	}
+
+	if got := string(RenderPressure(nil, true)); got != "some avg10=0.00 avg60=0.00 avg300=0.00 total=0\n" {
+		t.Fatalf("RenderPressure empty cpu = %q", got)
+	}
+	if got := string(RenderPressure([]byte("garbage"), false)); got != "some avg10=0.00 avg60=0.00 avg300=0.00 total=0\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n" {
+		t.Fatalf("RenderPressure invalid mem = %q", got)
+	}
+	rawPSI := []byte("  some avg10=1.20 avg60=0.50 avg300=0.10 total=999\nfull avg10=0.10 avg60=0.05 avg300=0.01 total=10  \n")
+	wantPSI := "some avg10=1.20 avg60=0.50 avg300=0.10 total=999\nfull avg10=0.10 avg60=0.05 avg300=0.01 total=10\n"
+	if got := string(RenderPressure(rawPSI, false)); got != wantPSI {
+		t.Fatalf("RenderPressure valid = %q, want %q", got, wantPSI)
 	}
 }

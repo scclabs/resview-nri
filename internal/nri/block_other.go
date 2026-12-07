@@ -27,3 +27,8 @@ import (
 func DiscoverBlockDevices([]*api.Mount) []fusefs.BlockDevice {
 	return nil
 }
+
+// DiscoverBlockDevicesWithConfig is Linux-only.
+func DiscoverBlockDevicesWithConfig([]*api.Mount, []*api.LinuxDevice, BlockConfig) []fusefs.BlockDevice {
+	return nil
+}

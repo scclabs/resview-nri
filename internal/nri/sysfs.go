@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -33,6 +34,7 @@ type hostCPUTemplate struct {
 	vulnerabilities map[string]string
 	cacheEntries    []cacheTemplate
 	freqFiles       map[string]string
+	regsIDFiles     map[string]string
 }
 
 var (
@@ -53,6 +55,9 @@ func getHostCPUTemplate(hostSysCPU string) *hostCPUTemplate {
 		cacheEntries:    readHostCacheTemplates(filepath.Join(hostSysCPU, "cpu0", "cache")),
 		freqFiles: readHostSimpleFiles(filepath.Join(hostSysCPU, "cpu0", "cpufreq"), []string{
 			"cpuinfo_max_freq", "cpuinfo_min_freq", "scaling_cur_freq",
+		}),
+		regsIDFiles: readHostSimpleFiles(filepath.Join(hostSysCPU, "cpu0", "regs", "identification"), []string{
+			"midr_el1", "revidr_el1",
 		}),
 	}
 	hostCPUCacheMu.Lock()
@@ -125,6 +130,59 @@ func FormatSingleCPUMask(cpuIndex, totalCPUs int) string {
 	return string(buf)
 }
 
+func formatCPUList(ids []int) string {
+	if len(ids) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	start := ids[0]
+	prev := ids[0]
+	flushRange := func(lo, hi int) {
+		if b.Len() > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString(strconv.Itoa(lo))
+		if hi > lo {
+			b.WriteByte('-')
+			b.WriteString(strconv.Itoa(hi))
+		}
+	}
+	for _, id := range ids[1:] {
+		if id == prev+1 {
+			prev = id
+			continue
+		}
+		flushRange(start, prev)
+		start = id
+		prev = id
+	}
+	flushRange(start, prev)
+	return b.String()
+}
+
+func formatCPUMaskForIDs(ids []int, totalCPUs int) string {
+	if totalCPUs < 1 {
+		totalCPUs = 1
+	} else if totalCPUs > fusefs.MaxVirtualCPUs {
+		totalCPUs = fusefs.MaxVirtualCPUs
+	}
+	words := (totalCPUs + 31) / 32
+	masks := make([]uint32, words)
+	for _, id := range ids {
+		if id >= 0 && id < totalCPUs {
+			masks[id/32] |= 1 << uint(id%32)
+		}
+	}
+	buf := make([]byte, 0, words*9)
+	for w := words - 1; w >= 0; w-- {
+		if len(buf) > 0 {
+			buf = append(buf, ',')
+		}
+		buf = appendHexUint32(buf, masks[w])
+	}
+	return string(buf)
+}
+
 // WriteSysCPU creates or updates a clean synthetic /sys/devices/system/cpu
 // directory for numCPUs logical processors so `lscpu`, glibc, and Python see
 // a coherent single-socket CPU topology without nested host sysfs mounts.
@@ -187,6 +245,21 @@ func WriteSysCPU(dir, hostSysCPU string, numCPUs int) error {
 		idxStr := strconv.Itoa(i)
 		idxNL := idxStr + "\n"
 		singleMaskNL := FormatSingleCPUMask(i, numCPUs) + "\n"
+		if !isNewCPU {
+			// If previously written in host topology mode, reset all virtual topology files.
+			for _, expect := range [5][2]string{
+				{"physical_package_id", "0\n"},
+				{"die_id", "0\n"},
+				{"core_id", idxNL},
+				{"thread_siblings_list", idxNL},
+				{"core_cpus_list", idxNL},
+			} {
+				if raw, err := os.ReadFile(filepath.Join(topoDir, expect[0])); err != nil || string(raw) != expect[1] {
+					isNewCPU = true
+					break
+				}
+			}
+		}
 		if isNewCPU {
 			topo := [13][2]string{
 				{"physical_package_id", "0\n"},
@@ -236,6 +309,15 @@ func WriteSysCPU(dir, hostSysCPU string, numCPUs int) error {
 			}
 		}
 
+		if isNewCPU && len(tmpl.regsIDFiles) > 0 {
+			regsDir := filepath.Join(cpuDir, "regs", "identification")
+			if os.MkdirAll(regsDir, 0o755) == nil {
+				for k, v := range tmpl.regsIDFiles {
+					_ = writeNewTextFile(filepath.Join(regsDir, k), v)
+				}
+			}
+		}
+
 		for _, ce := range tmpl.cacheEntries {
 			cDir := filepath.Join(cpuDir, "cache", ce.name)
 			if isNewCPU {
@@ -272,16 +354,7 @@ func WriteSysCPU(dir, hostSysCPU string, numCPUs int) error {
 		}
 	}
 
-	// Prune stale cpu<j> directories if a pod was resized downward.
-	entries, _ := os.ReadDir(dir)
-	for _, e := range entries {
-		if !e.IsDir() || !strings.HasPrefix(e.Name(), "cpu") {
-			continue
-		}
-		if idx, err := strconv.Atoi(strings.TrimPrefix(e.Name(), "cpu")); err == nil && idx >= numCPUs {
-			_ = os.RemoveAll(filepath.Join(dir, e.Name()))
-		}
-	}
+	pruneNumberedSubdirs(dir, "cpu", numCPUs)
 	return nil
 }
 
@@ -295,10 +368,15 @@ func WriteSysNode(dir string, numCPUs int) error {
 	node0 := filepath.Join(dir, "node0")
 	_, err := os.Stat(node0)
 	isNew := os.IsNotExist(err)
+	_, hasNode1Err := os.Stat(filepath.Join(dir, "node1"))
+	hadMultiNode := hasNode1Err == nil
+
 	if isNew {
 		if err := os.MkdirAll(node0, 0o755); err != nil {
 			return fmt.Errorf("mkdir sys-node %s: %w", node0, err)
 		}
+	}
+	if isNew || hadMultiNode {
 		staticFiles := [6][2]string{
 			{filepath.Join(dir, "online"), "0\n"},
 			{filepath.Join(dir, "possible"), "0\n"},
@@ -308,7 +386,7 @@ func WriteSysNode(dir string, numCPUs int) error {
 			{filepath.Join(node0, "distance"), "10\n"},
 		}
 		for _, kv := range staticFiles {
-			if err := writeNewTextFile(kv[0], kv[1]); err != nil {
+			if err := writeTextFile(kv[0], kv[1]); err != nil {
 				return err
 			}
 		}
@@ -316,7 +394,425 @@ func WriteSysNode(dir string, numCPUs int) error {
 	if err := writeTextFile(filepath.Join(node0, "cpulist"), FormatCPURange(numCPUs)+"\n"); err != nil {
 		return err
 	}
-	return writeTextFile(filepath.Join(node0, "cpumap"), FormatCPUMask(numCPUs)+"\n")
+	if err := writeTextFile(filepath.Join(node0, "cpumap"), FormatCPUMask(numCPUs)+"\n"); err != nil {
+		return err
+	}
+	if hadMultiNode {
+		pruneNumberedSubdirs(dir, "node", 1)
+	}
+	return nil
+}
+
+type hostCPUTopoInfo struct {
+	pkgID           string
+	dieID           string
+	coreID          string
+	threadSibsRaw   []byte
+	coreCPUsRaw     []byte
+	coreSibsRaw     []byte
+	packageCPUsRaw  []byte
+	dieCPUsRaw      []byte
+	cacheEntries    []cacheTemplate
+	freqFiles       map[string]string
+	regsIDFiles     map[string]string
+}
+
+// WriteSysTopologyHost synthesizes /sys/devices/system/cpu and /sys/devices/system/node
+// reflecting the real host SMT/socket/NUMA topology for the container's pinned host cpuIDs,
+// remapping host CPU IDs consistently to virtual indices 0..(N-1) so sysfs matches /proc/cpuinfo.
+// If len(cpuIDs) == 0 or host topology files are unavailable, it falls back to WriteSysCPU and WriteSysNode.
+func WriteSysTopologyHost(sysCPUDir, sysNodeDir, hostSysCPU, hostSysNode string, cpuIDs []int) error {
+	normalized := normalizeCPUIDs(cpuIDs)
+	if len(normalized) == 0 || hostSysCPU == "" {
+		if err := WriteSysCPU(sysCPUDir, hostSysCPU, max(len(normalized), 1)); err != nil {
+			return err
+		}
+		return WriteSysNode(sysNodeDir, max(len(normalized), 1))
+	}
+
+	numCPUs := len(normalized)
+	hostToVirt := make(map[int]int, numCPUs)
+	for virtIdx, hostID := range normalized {
+		hostToVirt[hostID] = virtIdx
+	}
+
+	infos := make([]hostCPUTopoInfo, numCPUs)
+	samePkg := make(map[string][]int)
+	sameDie := make(map[string][]int)
+	sameCore := make(map[string][]int)
+
+	for virtIdx, hostID := range normalized {
+		hostCPUDir := filepath.Join(hostSysCPU, "cpu"+strconv.Itoa(hostID))
+		topoSrc := filepath.Join(hostCPUDir, "topology")
+		pkgRaw, okPkg := readTrimmedFile(filepath.Join(topoSrc, "physical_package_id"))
+		coreRaw, okCore := readTrimmedFile(filepath.Join(topoSrc, "core_id"))
+		if !okPkg || !okCore {
+			if err := WriteSysCPU(sysCPUDir, hostSysCPU, numCPUs); err != nil {
+				return err
+			}
+			return WriteSysNode(sysNodeDir, numCPUs)
+		}
+		dieRaw, okDie := readTrimmedFile(filepath.Join(topoSrc, "die_id"))
+		if !okDie {
+			dieRaw = "0"
+		}
+
+		info := hostCPUTopoInfo{
+			pkgID:          pkgRaw,
+			dieID:          dieRaw,
+			coreID:         coreRaw,
+			threadSibsRaw:  readOptionalBytes(filepath.Join(topoSrc, "thread_siblings_list")),
+			coreCPUsRaw:    readOptionalBytes(filepath.Join(topoSrc, "core_cpus_list")),
+			coreSibsRaw:    readOptionalBytes(filepath.Join(topoSrc, "core_siblings_list")),
+			packageCPUsRaw: readOptionalBytes(filepath.Join(topoSrc, "package_cpus_list")),
+			dieCPUsRaw:     readOptionalBytes(filepath.Join(topoSrc, "die_cpus_list")),
+			cacheEntries:   readHostCacheTemplates(filepath.Join(hostCPUDir, "cache")),
+			freqFiles: readHostSimpleFiles(filepath.Join(hostCPUDir, "cpufreq"), []string{
+				"cpuinfo_max_freq", "cpuinfo_min_freq", "scaling_cur_freq",
+			}),
+			regsIDFiles: readHostSimpleFiles(filepath.Join(hostCPUDir, "regs", "identification"), []string{
+				"midr_el1", "revidr_el1",
+			}),
+		}
+		infos[virtIdx] = info
+
+		dieKey := pkgRaw + ":" + dieRaw
+		coreKey := dieKey + ":" + coreRaw
+		samePkg[pkgRaw] = append(samePkg[pkgRaw], virtIdx)
+		sameDie[dieKey] = append(sameDie[dieKey], virtIdx)
+		sameCore[coreKey] = append(sameCore[coreKey], virtIdx)
+	}
+
+	if err := os.MkdirAll(sysCPUDir, 0o755); err != nil {
+		return fmt.Errorf("mkdir sys-cpu %s: %w", sysCPUDir, err)
+	}
+	cpuRangeNL := FormatCPURange(numCPUs) + "\n"
+	topFiles := [6][2]string{
+		{"online", cpuRangeNL},
+		{"present", cpuRangeNL},
+		{"possible", cpuRangeNL},
+		{"offline", "\n"},
+		{"isolated", "\n"},
+		{"kernel_max", strconv.Itoa(numCPUs-1) + "\n"},
+	}
+	for _, kv := range topFiles {
+		if err := writeTextFile(filepath.Join(sysCPUDir, kv[0]), kv[1]); err != nil {
+			return err
+		}
+	}
+
+	tmpl := getHostCPUTemplate(hostSysCPU)
+	if len(tmpl.vulnerabilities) > 0 {
+		vulnDir := filepath.Join(sysCPUDir, "vulnerabilities")
+		if os.MkdirAll(vulnDir, 0o755) == nil {
+			for k, v := range tmpl.vulnerabilities {
+				_ = writeTextFile(filepath.Join(vulnDir, k), v)
+			}
+		}
+	}
+
+	for virtIdx, info := range infos {
+		cpuDir := filepath.Join(sysCPUDir, "cpu"+strconv.Itoa(virtIdx))
+		topoDir := filepath.Join(cpuDir, "topology")
+		if err := os.MkdirAll(topoDir, 0o755); err != nil {
+			return err
+		}
+		if virtIdx > 0 {
+			if err := writeTextFile(filepath.Join(cpuDir, "online"), "1\n"); err != nil {
+				return err
+			}
+		}
+
+		dieKey := info.pkgID + ":" + info.dieID
+		coreKey := dieKey + ":" + info.coreID
+
+		threadVirt := remapCPUList(info.threadSibsRaw, info.coreCPUsRaw, sameCore[coreKey], hostToVirt, virtIdx)
+		coreCPUsVirt := remapCPUList(info.coreCPUsRaw, info.threadSibsRaw, sameCore[coreKey], hostToVirt, virtIdx)
+		coreSibsVirt := remapCPUList(info.coreSibsRaw, info.packageCPUsRaw, samePkg[info.pkgID], hostToVirt, virtIdx)
+		pkgCPUsVirt := remapCPUList(info.packageCPUsRaw, info.coreSibsRaw, samePkg[info.pkgID], hostToVirt, virtIdx)
+		dieCPUsVirt := remapCPUList(info.dieCPUsRaw, info.coreSibsRaw, sameDie[dieKey], hostToVirt, virtIdx)
+
+		topo := [13][2]string{
+			{"physical_package_id", info.pkgID + "\n"},
+			{"die_id", info.dieID + "\n"},
+			{"core_id", info.coreID + "\n"},
+			{"thread_siblings_list", formatCPUList(threadVirt) + "\n"},
+			{"thread_siblings", formatCPUMaskForIDs(threadVirt, numCPUs) + "\n"},
+			{"core_cpus_list", formatCPUList(coreCPUsVirt) + "\n"},
+			{"core_cpus", formatCPUMaskForIDs(coreCPUsVirt, numCPUs) + "\n"},
+			{"core_siblings_list", formatCPUList(coreSibsVirt) + "\n"},
+			{"core_siblings", formatCPUMaskForIDs(coreSibsVirt, numCPUs) + "\n"},
+			{"package_cpus_list", formatCPUList(pkgCPUsVirt) + "\n"},
+			{"package_cpus", formatCPUMaskForIDs(pkgCPUsVirt, numCPUs) + "\n"},
+			{"die_cpus_list", formatCPUList(dieCPUsVirt) + "\n"},
+			{"die_cpus", formatCPUMaskForIDs(dieCPUsVirt, numCPUs) + "\n"},
+		}
+		for _, kv := range topo {
+			if err := writeTextFile(filepath.Join(topoDir, kv[0]), kv[1]); err != nil {
+				return err
+			}
+		}
+
+		freqFiles := info.freqFiles
+		if len(freqFiles) == 0 {
+			freqFiles = tmpl.freqFiles
+		}
+		if len(freqFiles) > 0 {
+			freqDir := filepath.Join(cpuDir, "cpufreq")
+			if os.MkdirAll(freqDir, 0o755) == nil {
+				for k, v := range freqFiles {
+					_ = writeTextFile(filepath.Join(freqDir, k), v)
+				}
+			}
+		}
+
+		regsFiles := info.regsIDFiles
+		if len(regsFiles) == 0 {
+			regsFiles = tmpl.regsIDFiles
+		}
+		if len(regsFiles) > 0 {
+			regsDir := filepath.Join(cpuDir, "regs", "identification")
+			if os.MkdirAll(regsDir, 0o755) == nil {
+				for k, v := range regsFiles {
+					_ = writeTextFile(filepath.Join(regsDir, k), v)
+				}
+			}
+		}
+
+		caches := info.cacheEntries
+		if len(caches) == 0 {
+			caches = tmpl.cacheEntries
+		}
+		for _, ce := range caches {
+			cDir := filepath.Join(cpuDir, "cache", ce.name)
+			if err := os.MkdirAll(cDir, 0o755); err != nil {
+				continue
+			}
+			sharedVirt := []int{virtIdx}
+			if rawShared := ce.files["shared_cpu_list"]; rawShared != "" {
+				sharedVirt = remapCPUList([]byte(rawShared), nil, nil, hostToVirt, virtIdx)
+			}
+			for k, v := range ce.files {
+				switch k {
+				case "shared_cpu_list":
+					v = formatCPUList(sharedVirt) + "\n"
+				case "shared_cpu_map":
+					v = formatCPUMaskForIDs(sharedVirt, numCPUs) + "\n"
+				}
+				_ = writeTextFile(filepath.Join(cDir, k), v)
+			}
+		}
+	}
+	pruneNumberedSubdirs(sysCPUDir, "cpu", numCPUs)
+
+	return writeSysNodeHost(sysNodeDir, hostSysNode, hostToVirt, numCPUs)
+}
+
+type activeHostNode struct {
+	hostNodeID int
+	virtCPUs   []int
+	distRaw    string
+}
+
+func writeSysNodeHost(sysNodeDir, hostSysNode string, hostToVirt map[int]int, numCPUs int) error {
+	if hostSysNode == "" {
+		return WriteSysNode(sysNodeDir, numCPUs)
+	}
+	entries, err := os.ReadDir(hostSysNode)
+	if err != nil {
+		return WriteSysNode(sysNodeDir, numCPUs)
+	}
+
+	var allHostNodes []int
+	for _, e := range entries {
+		if !e.IsDir() || !strings.HasPrefix(e.Name(), "node") {
+			continue
+		}
+		idx, convErr := strconv.Atoi(strings.TrimPrefix(e.Name(), "node"))
+		if convErr == nil && idx >= 0 {
+			allHostNodes = append(allHostNodes, idx)
+		}
+	}
+	if len(allHostNodes) == 0 {
+		return WriteSysNode(sysNodeDir, numCPUs)
+	}
+	slices.Sort(allHostNodes)
+
+	hostNodePos := make(map[int]int, len(allHostNodes))
+	for pos, id := range allHostNodes {
+		hostNodePos[id] = pos
+	}
+
+	var active []activeHostNode
+	for _, hostNodeID := range allHostNodes {
+		nodeSrc := filepath.Join(hostSysNode, "node"+strconv.Itoa(hostNodeID))
+		rawList := readOptionalBytes(filepath.Join(nodeSrc, "cpulist"))
+		if len(rawList) == 0 {
+			continue
+		}
+		hostCPUs := fusefs.ParseCPUSetList(rawList)
+		var virtCPUs []int
+		for _, h := range hostCPUs {
+			if v, ok := hostToVirt[h]; ok {
+				virtCPUs = append(virtCPUs, v)
+			}
+		}
+		if len(virtCPUs) == 0 {
+			continue
+		}
+		slices.Sort(virtCPUs)
+		virtCPUs = slices.Compact(virtCPUs)
+		distRaw, _ := readTrimmedFile(filepath.Join(nodeSrc, "distance"))
+		active = append(active, activeHostNode{
+			hostNodeID: hostNodeID,
+			virtCPUs:   virtCPUs,
+			distRaw:    distRaw,
+		})
+	}
+	if len(active) == 0 {
+		return WriteSysNode(sysNodeDir, numCPUs)
+	}
+
+	if err := os.MkdirAll(sysNodeDir, 0o755); err != nil {
+		return fmt.Errorf("mkdir sys-node %s: %w", sysNodeDir, err)
+	}
+	numNodes := len(active)
+	nodeRangeNL := FormatCPURange(numNodes) + "\n"
+	topFiles := [5][2]string{
+		{filepath.Join(sysNodeDir, "online"), nodeRangeNL},
+		{filepath.Join(sysNodeDir, "possible"), nodeRangeNL},
+		{filepath.Join(sysNodeDir, "has_cpu"), nodeRangeNL},
+		{filepath.Join(sysNodeDir, "has_memory"), nodeRangeNL},
+		{filepath.Join(sysNodeDir, "has_normal_memory"), nodeRangeNL},
+	}
+	for _, kv := range topFiles {
+		if err := writeTextFile(kv[0], kv[1]); err != nil {
+			return err
+		}
+	}
+
+	for virtNodeIdx, an := range active {
+		nDir := filepath.Join(sysNodeDir, "node"+strconv.Itoa(virtNodeIdx))
+		if err := os.MkdirAll(nDir, 0o755); err != nil {
+			return fmt.Errorf("mkdir sys-node %s: %w", nDir, err)
+		}
+		if err := writeTextFile(filepath.Join(nDir, "cpulist"), formatCPUList(an.virtCPUs)+"\n"); err != nil {
+			return err
+		}
+		if err := writeTextFile(filepath.Join(nDir, "cpumap"), formatCPUMaskForIDs(an.virtCPUs, numCPUs)+"\n"); err != nil {
+			return err
+		}
+		dist := filterNodeDistance(an.distRaw, virtNodeIdx, active, hostNodePos, len(allHostNodes))
+		if err := writeTextFile(filepath.Join(nDir, "distance"), dist); err != nil {
+			return err
+		}
+	}
+	pruneNumberedSubdirs(sysNodeDir, "node", numNodes)
+	return nil
+}
+
+func filterNodeDistance(distRaw string, selfIdx int, active []activeHostNode, hostNodePos map[int]int, totalHostNodes int) string {
+	fields := strings.Fields(distRaw)
+	if len(fields) == totalHostNodes && totalHostNodes > 0 {
+		out := make([]string, 0, len(active))
+		valid := true
+		for _, a := range active {
+			pos, ok := hostNodePos[a.hostNodeID]
+			if !ok || pos < 0 || pos >= len(fields) {
+				valid = false
+				break
+			}
+			out = append(out, fields[pos])
+		}
+		if valid && len(out) == len(active) {
+			return strings.Join(out, " ") + "\n"
+		}
+	}
+	out := make([]string, len(active))
+	for i := range active {
+		if i == selfIdx {
+			out[i] = "10"
+		} else {
+			out[i] = "20"
+		}
+	}
+	return strings.Join(out, " ") + "\n"
+}
+
+func normalizeCPUIDs(cpuIDs []int) []int {
+	if len(cpuIDs) == 0 {
+		return nil
+	}
+	out := make([]int, 0, min(len(cpuIDs), fusefs.MaxVirtualCPUs))
+	for _, id := range cpuIDs {
+		if id >= 0 {
+			out = append(out, id)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	slices.Sort(out)
+	out = slices.Compact(out)
+	if len(out) > fusefs.MaxVirtualCPUs {
+		out = out[:fusefs.MaxVirtualCPUs]
+	}
+	return out
+}
+
+func remapCPUList(primary, secondary []byte, fallbackGroup []int, hostToVirt map[int]int, selfVirt int) []int {
+	raw := primary
+	if len(raw) == 0 {
+		raw = secondary
+	}
+	var out []int
+	if len(raw) > 0 {
+		for _, hostID := range fusefs.ParseCPUSetList(raw) {
+			if virtID, ok := hostToVirt[hostID]; ok {
+				out = append(out, virtID)
+			}
+		}
+	} else if len(fallbackGroup) > 0 {
+		out = append(out, fallbackGroup...)
+	}
+	out = append(out, selfVirt)
+	slices.Sort(out)
+	return slices.Compact(out)
+}
+
+func pruneNumberedSubdirs(dir, prefix string, keepCount int) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		if !e.IsDir() || !strings.HasPrefix(e.Name(), prefix) {
+			continue
+		}
+		if idx, err := strconv.Atoi(strings.TrimPrefix(e.Name(), prefix)); err == nil && idx >= keepCount {
+			_ = os.RemoveAll(filepath.Join(dir, e.Name()))
+		}
+	}
+}
+
+func readTrimmedFile(path string) (string, bool) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return "", false
+	}
+	s := strings.TrimSpace(string(raw))
+	if s == "" {
+		return "", false
+	}
+	return s, true
+}
+
+func readOptionalBytes(path string) []byte {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil
+	}
+	return raw
 }
 
 // WriteSysBlock writes a clean /sys/block view containing only Pod-owned
