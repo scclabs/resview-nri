@@ -43,32 +43,23 @@ type ociConfig struct {
 	} `json:"root"`
 }
 
-func isValidPodKey(podKey string) bool {
-	if len(podKey) != 18 || !strings.HasPrefix(podKey, "p-") {
-		return false
-	}
-	for i := 2; i < len(podKey); i++ {
-		c := podKey[i]
-		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
-			return false
-		}
-	}
-	return true
-}
-
-// RunOCIHook executes inside the container's mount namespace right after runc
-// mounts /proc and /sys and right before overlay-nri's CreateContainer hook
-// moves /proc and /sys into the persistent OverlayFS merged root. Running as
+// RunOCIHookContainer executes inside the container's mount namespace right after
+// runc/crun mounts /proc and /sys and right before overlay-nri's CreateContainer
+// hook moves /proc and /sys into the persistent OverlayFS merged root. Running as
 // an OCI CreateContainer hook avoids runc v1.2+'s checkProcMount rejection of
 // spec.Mounts entries beneath /proc while remaining completely unprivileged
 // inside the final container.
-func RunOCIHook(stdin io.Reader, runtimeRoot, podKey string) error {
+func RunOCIHookContainer(stdin io.Reader, runtimeRoot, podKey, ctrKey string) error {
 	if runtimeRoot == "" {
 		runtimeRoot = DefaultRuntimeRoot
 	}
 	if !isValidPodKey(podKey) {
 		return fmt.Errorf("invalid --pod-key %q", podKey)
 	}
+	if ctrKey != "" && !isValidContainerKey(ctrKey) {
+		return fmt.Errorf("invalid --container-key %q", ctrKey)
+	}
+
 	var state ociHookState
 	if err := json.NewDecoder(io.LimitReader(stdin, 1<<20)).Decode(&state); err != nil {
 		return fmt.Errorf("decode OCI hook state: %w", err)
@@ -82,9 +73,21 @@ func RunOCIHook(stdin io.Reader, runtimeRoot, podKey string) error {
 	}
 
 	fuseDir := filepath.Join(runtimeRoot, "fuse")
-	podDir := filepath.Join(runtimeRoot, "pods", podKey)
+	viewDir := filepath.Join(runtimeRoot, "pods", podKey)
+	if ctrKey != "" {
+		viewDir = filepath.Join(viewDir, ctrKey)
+	}
+
+	manifest, hasManifest := ReadHookManifest(filepath.Join(viewDir, "hook.json"))
+	modEnabled := func(name string) bool {
+		if !hasManifest || manifest.Modules == nil {
+			return true
+		}
+		return manifest.Modules[name]
+	}
 
 	type mountPair struct {
+		module      string
 		src         string
 		dst         string
 		optional    bool
@@ -92,42 +95,51 @@ func RunOCIHook(stdin io.Reader, runtimeRoot, podKey string) error {
 	}
 	pairs := []mountPair{
 		// Dynamic Cgroup v2 FUSE virtual files
-		{src: filepath.Join(fuseDir, "meminfo"), dst: "proc/meminfo"},
-		{src: filepath.Join(fuseDir, "cpuinfo"), dst: "proc/cpuinfo"},
-		{src: filepath.Join(fuseDir, "stat"), dst: "proc/stat"},
-		{src: filepath.Join(fuseDir, "uptime"), dst: "proc/uptime"},
-		{src: filepath.Join(fuseDir, "diskstats"), dst: "proc/diskstats"},
-		// Static per-Pod views
-		{src: filepath.Join(podDir, "swaps"), dst: "proc/swaps", optional: true},
-		{src: filepath.Join(podDir, "partitions"), dst: "proc/partitions", optional: true},
-		{src: filepath.Join(podDir, "sys-cpu"), dst: "sys/devices/system/cpu"},
-		{src: filepath.Join(podDir, "sys-node"), dst: "sys/devices/system/node", optional: true},
+		{module: "meminfo", src: filepath.Join(fuseDir, "meminfo"), dst: "proc/meminfo"},
+		{module: "cpuinfo", src: filepath.Join(fuseDir, "cpuinfo"), dst: "proc/cpuinfo"},
+		{module: "stat", src: filepath.Join(fuseDir, "stat"), dst: "proc/stat"},
+		{module: "uptime", src: filepath.Join(fuseDir, "uptime"), dst: "proc/uptime"},
+		{module: "loadavg", src: filepath.Join(fuseDir, "loadavg"), dst: "proc/loadavg", optional: true},
+		{module: "diskstats", src: filepath.Join(fuseDir, "diskstats"), dst: "proc/diskstats"},
+		{module: "swaps", src: filepath.Join(fuseDir, "swaps"), dst: "proc/swaps", optional: true},
+		{module: "pressure", src: filepath.Join(fuseDir, "pressure-cpu"), dst: "proc/pressure/cpu", optional: true},
+		{module: "pressure", src: filepath.Join(fuseDir, "pressure-memory"), dst: "proc/pressure/memory", optional: true},
+		{module: "pressure", src: filepath.Join(fuseDir, "pressure-io"), dst: "proc/pressure/io", optional: true},
+		// Static per-container views
+		{module: "partitions", src: filepath.Join(viewDir, "partitions"), dst: "proc/partitions", optional: true},
+		{module: "sys-cpu", src: filepath.Join(viewDir, "sys-cpu"), dst: "sys/devices/system/cpu"},
+		{module: "sys-node", src: filepath.Join(viewDir, "sys-node"), dst: "sys/devices/system/node", optional: true},
 		// Isolate sys/block as MS_PRIVATE so child blockstat mounts below never
 		// propagate back into runtimeRoot or sibling containers in the same Pod.
-		{src: filepath.Join(podDir, "sys-block"), dst: "sys/block", makePrivate: true},
+		{module: "sys-block", src: filepath.Join(viewDir, "sys-block"), dst: "sys/block", makePrivate: true},
 	}
 
 	for _, mp := range pairs {
+		if !modEnabled(mp.module) {
+			continue
+		}
 		if err := bindMountNoFollow(rootfs, mp.dst, mp.src, mp.optional, mp.makePrivate); err != nil {
 			return err
 		}
 	}
 
-	// Bind dynamic FUSE /sys/block/<vdev>/stat files for each Pod-owned block
+	// Bind dynamic FUSE /sys/block/<vdev>/stat files for each container-owned block
 	// device so modern sysstat `iostat` (>= 12.x) sees live Cgroup v2 IO counters.
-	sysBlockPodDir := filepath.Join(podDir, "sys-block")
-	if entries, readErr := os.ReadDir(sysBlockPodDir); readErr == nil {
-		for _, e := range entries {
-			if !e.IsDir() || !fusefs.IsSafeDevName(e.Name()) {
-				continue
-			}
-			srcStat := filepath.Join(fuseDir, "blockstat-"+e.Name())
-			if _, statErr := os.Stat(srcStat); statErr != nil {
-				continue
-			}
-			dstRel := filepath.ToSlash(filepath.Join("sys/block", e.Name(), "stat"))
-			if err := bindMountNoFollow(rootfs, dstRel, srcStat, true, false); err != nil {
-				return err
+	if modEnabled("sys-block") {
+		sysBlockViewDir := filepath.Join(viewDir, "sys-block")
+		if entries, readErr := os.ReadDir(sysBlockViewDir); readErr == nil {
+			for _, e := range entries {
+				if !e.IsDir() || !fusefs.IsSafeDevName(e.Name()) {
+					continue
+				}
+				srcStat := filepath.Join(fuseDir, "blockstat-"+e.Name())
+				if _, statErr := os.Stat(srcStat); statErr != nil {
+					continue
+				}
+				dstRel := filepath.ToSlash(filepath.Join("sys/block", e.Name(), "stat"))
+				if err := bindMountNoFollow(rootfs, dstRel, srcStat, true, false); err != nil {
+					return err
+				}
 			}
 		}
 	}
@@ -144,10 +156,19 @@ func bindMountNoFollow(rootfs, relDst, src string, optional, makePrivate bool) e
 		}
 		return fmt.Errorf("resolve mount target %s under %s: %w", relDst, rootfs, err)
 	}
+	if optional {
+		if _, statErr := os.Stat(src); errors.Is(statErr, os.ErrNotExist) {
+			_ = unix.Close(fd)
+			return nil
+		}
+	}
 	fdPath := "/proc/self/fd/" + strconv.Itoa(fd)
 	bindErr := unix.Mount(src, fdPath, "", unix.MS_BIND, "")
 	_ = unix.Close(fd)
 	if bindErr != nil {
+		if optional && errors.Is(bindErr, unix.ENOENT) {
+			return nil
+		}
 		return fmt.Errorf("bind mount %s -> %s: %w", src, filepath.Join(rootfs, relDst), bindErr)
 	}
 

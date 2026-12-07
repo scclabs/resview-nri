@@ -20,6 +20,7 @@ package nri
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"path"
 	"path/filepath"
@@ -34,12 +35,72 @@ import (
 	"github.com/scclabs/resview-nri/internal/fusefs"
 )
 
+type blockDiscoveryDeps struct {
+	hostRootBlockDev func() (uint32, uint32)
+	statDev          func(hostPath string) (uint32, uint32, bool)
+	sysDevBlock      func(major, minor uint32) string
+}
+
+func defaultBlockDiscoveryDeps() blockDiscoveryDeps {
+	return blockDiscoveryDeps{
+		hostRootBlockDev: hostRootBlockDev,
+		statDev: func(hostPath string) (uint32, uint32, bool) {
+			var st unix.Stat_t
+			if err := statHostPath(hostPath, &st); err != nil {
+				return 0, 0, false
+			}
+			return unix.Major(st.Dev), unix.Minor(st.Dev), true
+		},
+		sysDevBlock: hostSysDevBlock,
+	}
+}
+
 // DiscoverBlockDevices inspects container mounts (while rootdisk and docker-data
 // mounts are still attached in 05-resview-nri before 10-overlay-nri / 20-docker-nri
 // remove them) and resolves each real block-backed PVC mount to a clean virtual
-// whole-disk entry (vda = rootdisk, vdb = docker-data, vdc+ = additional block PVCs).
+// whole-disk entry using DefaultBlockConfig.
 func DiscoverBlockDevices(mounts []*api.Mount) []fusefs.BlockDevice {
-	hostRootMajor, hostRootMinor := hostRootBlockDev()
+	return DiscoverBlockDevicesWithConfig(mounts, nil, DefaultBlockConfig())
+}
+
+// DiscoverBlockDevicesWithConfig inspects container filesystem mounts and Raw
+// Block (volumeMode: Block) devices and resolves each block volume to a clean
+// virtual whole-disk entry ordered and filtered by cfg.
+func DiscoverBlockDevicesWithConfig(mounts []*api.Mount, devices []*api.LinuxDevice, cfg BlockConfig) []fusefs.BlockDevice {
+	return discoverBlockDevicesWithDeps(mounts, devices, cfg, defaultBlockDiscoveryDeps())
+}
+
+func discoverBlockDevicesWithDeps(mounts []*api.Mount, devices []*api.LinuxDevice, cfg BlockConfig, deps blockDiscoveryDeps) []fusefs.BlockDevice {
+	prefix := cfg.DiskNamePrefix
+	if prefix == "" || !fusefs.IsSafeDevName(prefix+"a") {
+		prefix = "vd"
+	}
+
+	prioMap := make(map[string]int, len(cfg.PriorityMounts))
+	for i, p := range cfg.PriorityMounts {
+		cp := path.Clean(strings.TrimSpace(p))
+		if cp != "" && cp != "." {
+			if _, exists := prioMap[cp]; !exists {
+				prioMap[cp] = i
+			}
+		}
+	}
+	allowHostRoot := make(map[string]bool, len(cfg.AllowHostRootMounts))
+	for _, p := range cfg.AllowHostRootMounts {
+		cp := path.Clean(strings.TrimSpace(p))
+		if cp != "" && cp != "." {
+			allowHostRoot[cp] = true
+		}
+	}
+	ignoreMap := make(map[string]bool, len(cfg.IgnoreMounts))
+	for _, p := range cfg.IgnoreMounts {
+		cp := path.Clean(strings.TrimSpace(p))
+		if cp != "" && cp != "." {
+			ignoreMap[cp] = true
+		}
+	}
+
+	hostRootMajor, hostRootMinor := deps.hostRootBlockDev()
 
 	type candidate struct {
 		priority  int
@@ -53,50 +114,29 @@ func DiscoverBlockDevices(mounts []*api.Mount) []fusefs.BlockDevice {
 
 	seenDev := make(map[string]bool)
 	var cands []candidate
+	defaultPrio := len(cfg.PriorityMounts) + 100
 
-	for _, m := range mounts {
-		if m == nil || m.Source == "" || m.Destination == "" {
-			continue
-		}
-		dest := path.Clean(m.Destination)
-		if isIgnoredMountDest(dest) {
-			continue
-		}
-		var st unix.Stat_t
-		if err := statHostPath(m.Source, &st); err != nil {
-			continue
-		}
-		major := unix.Major(st.Dev)
-		minor := unix.Minor(st.Dev)
-		// Major 0 indicates anonymous/virtual filesystems (tmpfs, overlay, nfs, cephfs, fuse).
-		if major == 0 {
-			continue
-		}
-		wholeMaj, wholeMin, isPart := resolveWholeDisk(major, minor)
+	addCandidate := func(major, minor uint32, dest string) {
+		wholeMaj, wholeMin, isPart := resolveWholeDiskWithSys(major, minor, deps.sysDevBlock)
 		if wholeMaj == 0 {
-			continue
+			return
 		}
-		// Skip kubelet host-root-backed mounts (emptyDir / secrets / configMaps /
-		// termination-log / hosts) unless they are explicitly the DevBox rootdisk
-		// or docker-data mount on a dedicated local-path block volume.
+		// Skip kubelet host-root-backed mounts unless explicitly allowlisted
+		// (e.g. DevBox rootdisk / docker-data local-path block volumes).
 		isHostRoot := hostRootMajor > 0 && wholeMaj == hostRootMajor && wholeMin == hostRootMinor
-		if isHostRoot && dest != "/mnt/.devbox-rootdisk" && dest != "/mnt/.devbox-docker" {
-			continue
+		if isHostRoot && !allowHostRoot[dest] {
+			return
 		}
-
 		key := fmt.Sprintf("%d:%d", wholeMaj, wholeMin)
 		if seenDev[key] {
-			continue
+			return
 		}
 		seenDev[key] = true
 
-		sectors, secSize := readBlockDevGeometry(wholeMaj, wholeMin)
-		prio := 20
-		switch dest {
-		case "/mnt/.devbox-rootdisk":
-			prio = 0
-		case "/mnt/.devbox-docker":
-			prio = 10
+		sectors, secSize := readBlockDevGeometryWithSys(wholeMaj, wholeMin, deps.sysDevBlock)
+		prio := defaultPrio
+		if p, exists := prioMap[dest]; exists {
+			prio = p
 		}
 		cands = append(cands, candidate{
 			priority:  prio,
@@ -109,6 +149,40 @@ func DiscoverBlockDevices(mounts []*api.Mount) []fusefs.BlockDevice {
 		})
 	}
 
+	for _, m := range mounts {
+		if m == nil || m.Source == "" || m.Destination == "" {
+			continue
+		}
+		dest := path.Clean(m.Destination)
+		if isIgnoredMountDest(dest) || ignoreMap[dest] {
+			continue
+		}
+		major, minor, ok := deps.statDev(m.Source)
+		// Major 0 indicates anonymous/virtual filesystems (tmpfs, overlay, nfs, cephfs, fuse).
+		if !ok || major == 0 {
+			continue
+		}
+		addCandidate(major, minor, dest)
+	}
+
+	// Scan Raw Block PVC device nodes (volumeMode: Block).
+	for _, dev := range devices {
+		if dev == nil || dev.Type != "b" || dev.Major <= 0 || dev.Minor < 0 {
+			continue
+		}
+		if dev.Major > math.MaxUint32 || dev.Minor > math.MaxUint32 {
+			continue
+		}
+		dest := fmt.Sprintf("block:%d:%d", dev.Major, dev.Minor)
+		if dev.Path != "" {
+			dest = path.Clean(dev.Path)
+		}
+		if ignoreMap[dest] {
+			continue
+		}
+		addCandidate(uint32(dev.Major), uint32(dev.Minor), dest)
+	}
+
 	sort.Slice(cands, func(i, j int) bool {
 		if cands[i].priority != cands[j].priority {
 			return cands[i].priority < cands[j].priority
@@ -119,7 +193,7 @@ func DiscoverBlockDevices(mounts []*api.Mount) []fusefs.BlockDevice {
 	out := make([]fusefs.BlockDevice, 0, len(cands))
 	for i, c := range cands {
 		out = append(out, fusefs.BlockDevice{
-			Name:         virtualDiskName(i),
+			Name:         virtualDiskNameWithPrefix(prefix, i),
 			MountDest:    c.dest,
 			Major:        c.major,
 			Minor:        c.minor,
@@ -131,11 +205,11 @@ func DiscoverBlockDevices(mounts []*api.Mount) []fusefs.BlockDevice {
 	return out
 }
 
-func virtualDiskName(idx int) string {
+func virtualDiskNameWithPrefix(prefix string, idx int) string {
 	if idx < 26 {
-		return fmt.Sprintf("vd%c", 'a'+idx)
+		return fmt.Sprintf("%s%c", prefix, 'a'+idx)
 	}
-	return fmt.Sprintf("vd%d", idx)
+	return fmt.Sprintf("%s%d", prefix, idx)
 }
 
 func isIgnoredMountDest(dest string) bool {
@@ -171,7 +245,7 @@ func hostRootBlockDev() (uint32, uint32) {
 		if maj == 0 {
 			return
 		}
-		hostRootMajor, hostRootMinor, _ = resolveWholeDisk(maj, min)
+		hostRootMajor, hostRootMinor, _ = resolveWholeDiskWithSys(maj, min, hostSysDevBlock)
 	})
 	return hostRootMajor, hostRootMinor
 }
@@ -192,8 +266,8 @@ func hostSysDevBlock(major, minor uint32) string {
 	return fmt.Sprintf("/sys/dev/block/%d:%d", major, minor)
 }
 
-func resolveWholeDisk(major, minor uint32) (uint32, uint32, bool) {
-	devDir := hostSysDevBlock(major, minor)
+func resolveWholeDiskWithSys(major, minor uint32, sysDevBlock func(uint32, uint32) string) (uint32, uint32, bool) {
+	devDir := sysDevBlock(major, minor)
 	if _, err := os.Stat(filepath.Join(devDir, "partition")); err != nil {
 		// Not a partition (whole block device such as rbd*, loop*, nvme0n1, dm-*).
 		return major, minor, false
@@ -214,8 +288,8 @@ func resolveWholeDisk(major, minor uint32) (uint32, uint32, bool) {
 	return uint32(pMaj), uint32(pMin), true
 }
 
-func readBlockDevGeometry(major, minor uint32) (sectors uint64, hwSectorSize uint32) {
-	devDir := hostSysDevBlock(major, minor)
+func readBlockDevGeometryWithSys(major, minor uint32, sysDevBlock func(uint32, uint32) string) (sectors uint64, hwSectorSize uint32) {
+	devDir := sysDevBlock(major, minor)
 	if raw, err := os.ReadFile(filepath.Join(devDir, "size")); err == nil {
 		sectors, _ = strconv.ParseUint(strings.TrimSpace(string(raw)), 10, 64)
 	}
