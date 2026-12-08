@@ -152,6 +152,11 @@ type Plugin struct {
 	// 0 unknown, 1 present, 2 absent. v1 never creates it, so once it is gone
 	// container removal skips the filesystem entirely.
 	legacyPods atomic.Int32
+
+	// hookStatic caches the hook binary path and --runtime-root argument.
+	hookStaticOnce sync.Once
+	hookBin        string
+	hookRootArg    string
 }
 
 const (
@@ -163,11 +168,11 @@ const (
 // removeLegacyView deletes a v0.2 per-Pod (ctr == nil) or per-container
 // tmpfs view, and the pods/ tree itself once it is empty.
 func (p *Plugin) removeLegacyView(pod *api.PodSandbox, ctr *api.Container) {
-	podsDir := filepath.Join(p.runtimeRoot(), "pods")
-	switch p.legacyPods.Load() {
-	case legacyAbsent:
+	if p.legacyPods.Load() == legacyAbsent {
 		return
-	case legacyUnknown:
+	}
+	podsDir := filepath.Join(p.runtimeRoot(), "pods")
+	if p.legacyPods.Load() == legacyUnknown {
 		if _, err := os.Lstat(podsDir); errors.Is(err, os.ErrNotExist) {
 			p.legacyPods.Store(legacyAbsent)
 			return
@@ -197,7 +202,37 @@ func (p *Plugin) hookPath() string {
 	if p.HookPath != "" {
 		return p.HookPath
 	}
-	return filepath.Join(DefaultHostOptDir, "bin", "resview-nri")
+	return DefaultHostOptDir + "/bin/resview-nri"
+}
+
+// hookAdjustment co-allocates everything CreateContainer returns, so a managed
+// container costs one allocation for the adjustment instead of seven.
+type hookAdjustment struct {
+	adj   api.ContainerAdjustment
+	hooks api.Hooks
+	list  [1]*api.Hook
+	hook  api.Hook
+	args  [5]string
+}
+
+const (
+	hookKeyFlag     = "--container-key="
+	hookModulesFlag = "--modules=0x"
+)
+
+// hookDynamicArgs returns "--container-key=c-<16 hex>" and "--modules=0x<hex>"
+// carved out of a single string allocation.
+func hookDynamicArgs(ctrID string, mods fusefs.Modules) (keyArg, modArg string) {
+	var buf [len(hookKeyFlag) + 2 + 16 + len(hookModulesFlag) + 16]byte
+	b := append(buf[:0], hookKeyFlag...)
+	b = append(b, "c-"...)
+	sum := sha256.Sum256([]byte(ctrID))
+	b = hex.AppendEncode(b, sum[:8])
+	keyEnd := len(b)
+	b = append(b, hookModulesFlag...)
+	b = strconv.AppendUint(b, uint64(mods), 16)
+	all := string(b)
+	return all[:keyEnd], all[keyEnd:]
 }
 
 func (p *Plugin) runtimeRoot() string {
@@ -369,7 +404,8 @@ func (p *Plugin) CreateContainer(_ context.Context, pod *api.PodSandbox, ctr *ap
 		return nil, nil, nil
 	}
 
-	adjust := &api.ContainerAdjustment{}
+	ha := &hookAdjustment{}
+	adjust := &ha.adj
 	if singleOOM {
 		adjust.AddLinuxUnified("memory.oom.group", "0")
 	}
@@ -399,24 +435,21 @@ func (p *Plugin) CreateContainer(_ context.Context, pod *api.PodSandbox, ctr *ap
 		return nil, nil, fmt.Errorf("register container %s/%s/%s: %w", pod.GetNamespace(), pod.GetName(), ctr.GetName(), err)
 	}
 
-	cKey := containerKey(ctr)
-	hookBin := p.hookPath()
-	adjust.AddHooks(&api.Hooks{
-		CreateContainer: []*api.Hook{{
-			Path: hookBin,
-			Args: []string{
-				hookBin,
-				"--oci-hook",
-				"--runtime-root=" + p.runtimeRoot(),
-				"--container-key=" + cKey,
-				"--modules=" + rec.Modules.Hex(),
-			},
-		}},
+	p.hookStaticOnce.Do(func() {
+		p.hookBin = p.hookPath()
+		p.hookRootArg = "--runtime-root=" + p.runtimeRoot()
 	})
+	keyArg, modArg := hookDynamicArgs(containerIdentifier(ctr), rec.Modules)
+	ha.args = [5]string{p.hookBin, "--oci-hook", p.hookRootArg, keyArg, modArg}
+	ha.hook.Path = p.hookBin
+	ha.hook.Args = ha.args[:]
+	ha.list[0] = &ha.hook
+	ha.hooks.CreateContainer = ha.list[:]
+	adjust.Hooks = &ha.hooks
 
 	if p.Logf != nil {
 		p.logf("Configured resource view pod=%s/%s container=%s ctrKey=%s cpus=%d scope=%s topo=%s modules=%s blockDevs=%d singleProcessOOM=%v",
-			pod.GetNamespace(), pod.GetName(), ctr.GetName(), cKey, rec.VirtualCPUs(), rec.Scope, rec.TopologyMode, rec.Modules, len(rec.BlockDevices), singleOOM)
+			pod.GetNamespace(), pod.GetName(), ctr.GetName(), keyArg[len(hookKeyFlag):], rec.VirtualCPUs(), rec.Scope, rec.TopologyMode, rec.Modules, len(rec.BlockDevices), singleOOM)
 	}
 	return adjust, nil, nil
 }

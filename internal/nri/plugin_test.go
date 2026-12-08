@@ -505,3 +505,15 @@ func TestCPURoundingAndFallbackRequests(t *testing.T) {
 		t.Fatalf("quota 4 + cpuset 2 = %d, want 2", got)
 	}
 }
+
+func TestHookDynamicArgsMatchesKeyAndModules(t *testing.T) {
+	for _, m := range []fusefs.Modules{0, 1, fusefs.ModAll, 0xffffffff} {
+		for _, id := range []string{"ctr-app", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"} {
+			k, mod := hookDynamicArgs(id, m)
+			ctr := &api.Container{Id: id}
+			if k != "--container-key="+containerKey(ctr) || mod != "--modules="+m.Hex() {
+				t.Fatalf("hookDynamicArgs(%q, %#x) = %q %q", id, uint32(m), k, mod)
+			}
+		}
+	}
+}

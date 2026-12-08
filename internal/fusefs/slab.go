@@ -400,6 +400,7 @@ type SlabWriter struct {
 	index    map[uint64]uint32   // key -> slot
 	pods     map[string][]uint32 // pod UID -> slots (DeletePod in O(containers of the pod))
 	slotPod  []string            // per-slot pod UID mirror
+	freeIdx  [][]uint32          // recycled pods slices (allocation-free churn)
 	free     []uint32            // free slot stack (lowest index on top)
 	gens     []uint32            // per-slot generation mirror
 }
@@ -418,10 +419,19 @@ func (w *SlabWriter) indexPodLocked(slot uint32, podUID string) {
 	}
 	w.unindexPodLocked(slot)
 	w.slotPod[slot] = podUID
-	if podUID != "" {
-		w.pods[podUID] = append(w.pods[podUID], slot)
+	if podUID == "" {
+		return
 	}
+	slots, ok := w.pods[podUID]
+	if !ok && len(w.freeIdx) > 0 {
+		slots = w.freeIdx[len(w.freeIdx)-1]
+		w.freeIdx = w.freeIdx[:len(w.freeIdx)-1]
+	}
+	w.pods[podUID] = append(slots, slot)
 }
+
+// maxFreePodIdx bounds the recycled pod-index slices kept for reuse.
+const maxFreePodIdx = 256
 
 func (w *SlabWriter) unindexPodLocked(slot uint32) {
 	old := w.slotPod[slot]
@@ -435,6 +445,9 @@ func (w *SlabWriter) unindexPodLocked(slot uint32) {
 	}
 	if len(slots) == 0 {
 		delete(w.pods, old)
+		if len(w.freeIdx) < maxFreePodIdx {
+			w.freeIdx = append(w.freeIdx, slots[:0])
+		}
 	} else {
 		w.pods[old] = slots
 	}
@@ -694,11 +707,18 @@ func (w *SlabWriter) DeletePod(podUID string) int {
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	slots := slices.Clone(w.pods[slabPodKey(podUID)])
-	for _, slot := range slots {
+	key := slabPodKey(podUID)
+	n := 0
+	// Delete from the tail; each delete unindexes the slot, shrinking the slice.
+	for slots := w.pods[key]; len(slots) > 0; slots = w.pods[key] {
+		slot := slots[len(slots)-1]
 		w.deleteSlotLocked(loadWord(w.mem, slotOff(slot)+wKey*8), slot)
+		if w.slotPod[slot] != "" { // defensive: never loop forever
+			w.unindexPodLocked(slot)
+		}
+		n++
 	}
-	return len(slots)
+	return n
 }
 
 // Retain deletes every record for which keep returns false.
