@@ -21,6 +21,7 @@ package fusefs
 import (
 	"os"
 	"path/filepath"
+	"strconv"
 	"testing"
 	"unsafe"
 
@@ -38,6 +39,28 @@ func TestSecurityFuseFailClosedAndHandleCaps(t *testing.T) {
 		}
 		if data, errno := srv.renderNodeForPID(node, 999999999); errno != -int32(unix.EACCES) || data != nil {
 			t.Fatalf("node=%d nonexistent pid got (%d, %v), want (-EACCES, nil)", node, errno, data)
+		}
+	}
+
+	// Host processes and non-Kubernetes containers (no Pod UID in the cgroup
+	// path) must fail closed even though their cgroup exists.
+	for pid, rel := range map[string]string{
+		"2001": "/system.slice/run-u42.service",
+		"2002": "/user.slice/user-0.slice/session-1.scope",
+		"2003": "/system.slice/docker-0123456789abcdef.scope",
+	} {
+		if err := os.MkdirAll(filepath.Join(dir, "cgroup", rel), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(dir, "proc", pid), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "proc", pid, "cgroup"), []byte("0::"+rel+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		n, _ := strconv.ParseUint(pid, 10, 32)
+		if data, errno := srv.renderNodeForPID(nodeMeminfo, uint32(n)); errno != -int32(unix.EACCES) || data != nil {
+			t.Fatalf("non-pod cgroup %s got (%d, %q), want -EACCES", rel, errno, data)
 		}
 	}
 

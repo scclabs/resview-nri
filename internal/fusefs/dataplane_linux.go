@@ -444,21 +444,24 @@ func (s *Server) resolveCallerCgroups(pid uint32, scratch *[8192]byte) (ctrDir, 
 		return "", "", "", ""
 	}
 	podUID = ExtractPodUIDFromCgroup(relClean)
+	if podUID == "" {
+		// Fail closed: host processes and non-Kubernetes containers (no Pod
+		// UID in their cgroup path) never get a rendered view.
+		return "", "", "", ""
+	}
 	ctrID = ExtractContainerIDFromCgroup(relClean)
-	if podUID != "" {
-		// Walk top-down so a container with a delegated cgroupns cannot spoof
-		// a deeper sub-cgroup carrying another pod UID segment.
-		for i := 1; i <= len(relClean); i++ {
-			if i < len(relClean) && relClean[i] != '/' {
-				continue
+	// Walk top-down so a container with a delegated cgroupns cannot spoof
+	// a deeper sub-cgroup carrying another pod UID segment.
+	for i := 1; i <= len(relClean); i++ {
+		if i < len(relClean) && relClean[i] != '/' {
+			continue
+		}
+		prefix := relClean[:i]
+		if ExtractPodUIDFromCgroup(prefix) == podUID {
+			if cand := filepath.Join(cleanRoot, strings.TrimPrefix(prefix, "/")); strings.HasPrefix(cand, cleanRoot+"/") {
+				podDir = cand
 			}
-			prefix := relClean[:i]
-			if ExtractPodUIDFromCgroup(prefix) == podUID {
-				if cand := filepath.Join(cleanRoot, strings.TrimPrefix(prefix, "/")); strings.HasPrefix(cand, cleanRoot+"/") {
-					podDir = cand
-				}
-				break
-			}
+			break
 		}
 	}
 	return ctrDir, podDir, podUID, ctrID
