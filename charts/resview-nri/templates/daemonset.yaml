@@ -72,9 +72,7 @@ spec:
             {{- with .Values.policy.includeNamespaces }}
             - --include-namespaces={{ join "," . }}
             {{- end }}
-            {{- with .Values.policy.excludeNamespaces }}
-            - --exclude-namespaces={{ join "," . }}
-            {{- end }}
+            - --exclude-namespaces={{ join "," (default (list) .Values.policy.excludeNamespaces) }}
             {{- with .Values.policy.podLabelSelector }}
             {{- $sel := . }}
             {{- $pairs := list }}
@@ -92,12 +90,14 @@ spec:
             {{- with .Values.policy.disabledModules }}
             - --disabled-modules={{ join "," . }}
             {{- end }}
-            {{- with .Values.blockDevices.priorityMounts }}
-            - --priority-mounts={{ join "," . }}
-            {{- end }}
+            - --priority-mounts={{ join "," (default (list) .Values.blockDevices.priorityMounts) }}
             {{- with .Values.blockDevices.ignoreMounts }}
             - --ignore-mounts={{ join "," . }}
             {{- end }}
+            {{- with .Values.blockDevices.allowHostRootMounts }}
+            - --allow-host-root-mounts={{ join "," . }}
+            {{- end }}
+            - --disk-name-prefix={{ .Values.blockDevices.diskNamePrefix | default "vd" }}
             {{- if .Values.metrics.addr }}
             - --metrics-addr={{ .Values.metrics.addr }}
             {{- end }}
@@ -138,6 +138,7 @@ spec:
               mountPath: {{ $nriDir }}
             - name: cgroup
               mountPath: /sys/fs/cgroup
+              readOnly: true
             - name: opt-dir
               mountPath: {{ .Values.optDir }}
             - name: runtime-root

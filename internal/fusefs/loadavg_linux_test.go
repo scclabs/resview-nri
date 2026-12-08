@@ -96,7 +96,7 @@ func TestSampleCgroupProcessesDepthAndStates(t *testing.T) {
 	}
 }
 
-func TestSampleCgroupProcessesBounded4096(t *testing.T) {
+func TestSampleCgroupProcessesBounded(t *testing.T) {
 	root := t.TempDir()
 	cg := filepath.Join(root, "cg")
 	proc := filepath.Join(root, "proc")
@@ -104,7 +104,7 @@ func TestSampleCgroupProcessesBounded4096(t *testing.T) {
 		t.Fatal(err)
 	}
 	var b strings.Builder
-	for tid := 1; tid <= 4200; tid++ {
+	for tid := 1; tid <= maxSampledTIDs+100; tid++ {
 		fmt.Fprintf(&b, "%d\n", tid)
 		pdir := filepath.Join(proc, fmt.Sprintf("%d", tid))
 		if err := os.MkdirAll(pdir, 0o755); err != nil {

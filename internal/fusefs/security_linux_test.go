@@ -19,6 +19,7 @@ limitations under the License.
 package fusefs
 
 import (
+	"os"
 	"path/filepath"
 	"testing"
 	"unsafe"
@@ -28,15 +29,7 @@ import (
 
 func TestSecurityFuseFailClosedAndHandleCaps(t *testing.T) {
 	dir := t.TempDir()
-	srv := &Server{
-		StateDir:     dir,
-		CgroupRoot:   filepath.Join(dir, "cgroup"),
-		store:        NewStateStore(dir),
-		handles:      make(map[uint64]*openHandle),
-		pidHandles:   make(map[uint32]int),
-		cpuInfoByNum: make(map[int][]byte),
-		fuseFD:       -1,
-	}
+	srv := newTestServer(t, dir, filepath.Join(dir, "cgroup"), filepath.Join(dir, "proc"), ViewScopeContainer)
 
 	// PID 0 and nonexistent PID must fail closed with EACCES, never host /proc/*.
 	for _, node := range []uint64{nodeMeminfo, nodeCPUInfo, nodeStat, nodeUptime, nodeDiskstats} {
@@ -48,7 +41,17 @@ func TestSecurityFuseFailClosedAndHandleCaps(t *testing.T) {
 		}
 	}
 
-	// Open handle cap per PID prevents FD exhaustion OOM.
+	// Per-cgroup open handle quota prevents FD exhaustion by one container.
+	ctrRel := "/kubepods.slice/kubepods-pod12345678_1234_1234_1234_123456789abc.slice/cri-containerd-quota.scope"
+	if err := os.MkdirAll(filepath.Join(dir, "cgroup", ctrRel), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "proc", "1234"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "proc", "1234", "cgroup"), []byte("0::"+ctrRel+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	sv, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_DGRAM, 0)
 	if err != nil {
 		t.Fatal(err)
@@ -61,17 +64,18 @@ func TestSecurityFuseFailClosedAndHandleCaps(t *testing.T) {
 
 	buf := make([]byte, 128)
 	var outHdr fuseOutHeader
-	for i := 0; i < maxHandlesPerPID; i++ {
-		srv.handleOpen(fuseInHeader{Unique: uint64(i + 1), NodeID: nodeMeminfo, Pid: 1234})
+	var scratch [8192]byte
+	for i := 0; i < maxHandlesPerCgroup; i++ {
+		srv.handleOpen(fuseInHeader{Unique: uint64(i + 1), NodeID: nodeMeminfo, Pid: 1234}, &scratch)
 		if _, err := unix.Read(sv[1], buf); err != nil {
 			t.Fatalf("read reply %d: %v", i, err)
 		}
 	}
-	if got := srv.pidHandles[1234]; got != maxHandlesPerPID {
-		t.Fatalf("pidHandles[1234] = %d, want %d", got, maxHandlesPerPID)
+	if got := srv.openHandles(); got != maxHandlesPerCgroup {
+		t.Fatalf("open handles = %d, want %d", got, maxHandlesPerCgroup)
 	}
-	// Next open for same PID must return -EMFILE.
-	srv.handleOpen(fuseInHeader{Unique: 9999, NodeID: nodeMeminfo, Pid: 1234})
+	// Next open from the same cgroup must return -EMFILE.
+	srv.handleOpen(fuseInHeader{Unique: 9999, NodeID: nodeMeminfo, Pid: 1234}, &scratch)
 	n, err := unix.Read(sv[1], buf)
 	if err != nil || n < int(unsafe.Sizeof(outHdr)) {
 		t.Fatalf("read EMFILE reply: n=%d err=%v", n, err)

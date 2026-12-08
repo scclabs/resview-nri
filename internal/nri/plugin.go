@@ -24,8 +24,6 @@ import (
 	"math"
 	"os"
 	"path/filepath"
-	"runtime"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -86,32 +84,9 @@ const (
 
 	// DefaultHostOptDir is where the static binary is installed for detached FUSE.
 	DefaultHostOptDir = "/opt/resview-nri"
-	// DefaultRuntimeRoot holds the shared FUSE mount, per-Pod/container static sysfs views, and Pod state JSONs.
+	// DefaultRuntimeRoot holds the shared FUSE mount, state.slab, and handoff.sock.
 	DefaultRuntimeRoot = "/run/resview-nri"
 )
-
-var allModules = []string{
-	"meminfo",
-	"cpuinfo",
-	"stat",
-	"uptime",
-	"loadavg",
-	"diskstats",
-	"swaps",
-	"pressure",
-	"sys-cpu",
-	"sys-node",
-	"sys-block",
-	"partitions",
-}
-
-var validModulesSet = func() map[string]bool {
-	m := make(map[string]bool, len(allModules))
-	for _, name := range allModules {
-		m[name] = true
-	}
-	return m
-}()
 
 // PolicyConfig defines default policy filters and resource virtualization options.
 type PolicyConfig struct {
@@ -123,25 +98,27 @@ type PolicyConfig struct {
 	CPURounding         fusefs.CPURounding
 	CPUFallbackRequests bool
 	TopologyMode        string
-	DisabledModules     []string
-	DisableLoadAvg      bool
+	// DisabledModules lists module names (see fusefs.ModuleNames) turned off
+	// by default; per-Pod annotations may re-enable them.
+	DisabledModules []string
 }
 
 // BlockConfig controls block device discovery priority, allowlisting, filtering, and naming.
 type BlockConfig struct {
-	PriorityMounts      []string
+	// PriorityMounts orders matching mount destinations first (vda, vdb, ...).
+	PriorityMounts []string
+	// AllowHostRootMounts lists mount destinations that may expose the host
+	// root disk (skipped by default so containers never see the node's disk).
 	AllowHostRootMounts []string
-	IgnoreMounts        []string
-	DiskNamePrefix      string
+	// IgnoreMounts lists mount destinations never treated as block volumes.
+	IgnoreMounts []string
+	// DiskNamePrefix names virtual disks (<prefix>a, <prefix>b, ...).
+	DiskNamePrefix string
 }
 
-// DefaultBlockConfig returns the default block device discovery configuration.
+// DefaultBlockConfig returns the neutral default block device discovery configuration.
 func DefaultBlockConfig() BlockConfig {
-	return BlockConfig{
-		PriorityMounts:      []string{"/mnt/.devbox-rootdisk", "/mnt/.devbox-docker"},
-		AllowHostRootMounts: []string{"/mnt/.devbox-rootdisk", "/mnt/.devbox-docker"},
-		DiskNamePrefix:      "vd",
-	}
+	return BlockConfig{DiskNamePrefix: "vd"}
 }
 
 // PluginMetrics stores atomic lifecycle event counters for observability and /metrics.
@@ -153,37 +130,31 @@ type PluginMetrics struct {
 	Errors          atomic.Uint64
 }
 
-// Plugin implements the containerd / CRI-O NRI callbacks for 05-resview-nri.
+// Plugin implements the containerd / CRI-O NRI callbacks for resview-nri.
+// Container state lives in a single mmap'd state.slab table shared with the
+// FUSE server; the plugin is its only writer.
 type Plugin struct {
 	RuntimeRoot string
 	HookPath    string
-	HostSysCPU  string
-	HostSysNode string
 	Policy      PolicyConfig
 	BlockCfg    BlockConfig
 	Metrics     *PluginMetrics
 	Logf        func(string, ...any)
+	// Slab is the state table writer. When nil it is opened lazily at
+	// <RuntimeRoot>/state.slab.
+	Slab *fusefs.SlabWriter
 
-	podLocks  [64]sync.Mutex
-	storeOnce sync.Once
-	store     *fusefs.StateStore
+	slabOnce sync.Once
+	slabErr  error
 }
 
-func (p *Plugin) stateStore() *fusefs.StateStore {
-	p.storeOnce.Do(func() {
-		p.store = fusefs.NewStateStore(filepath.Join(p.runtimeRoot(), "state"))
+func (p *Plugin) slab() (*fusefs.SlabWriter, error) {
+	p.slabOnce.Do(func() {
+		if p.Slab == nil {
+			p.Slab, p.slabErr = fusefs.OpenSlabWriter(filepath.Join(p.runtimeRoot(), fusefs.SlabFileName), 30*time.Second)
+		}
 	})
-	return p.store
-}
-
-func (p *Plugin) lockPod(key string) func() {
-	var h byte
-	for i := 0; i < len(key); i++ {
-		h = h*31 + key[i]
-	}
-	mu := &p.podLocks[h&63]
-	mu.Lock()
-	return mu.Unlock
+	return p.Slab, p.slabErr
 }
 
 func (p *Plugin) hookPath() string {
@@ -200,28 +171,12 @@ func (p *Plugin) runtimeRoot() string {
 	return DefaultRuntimeRoot
 }
 
-func (p *Plugin) hostSysCPU() string {
-	if p.HostSysCPU != "" {
-		return p.HostSysCPU
-	}
-	return "/sys/devices/system/cpu"
-}
-
-func (p *Plugin) hostSysNode() string {
-	if p.HostSysNode != "" {
-		return p.HostSysNode
-	}
-	return "/sys/devices/system/node"
-}
-
 func (p *Plugin) blockConfig() BlockConfig {
-	if len(p.BlockCfg.PriorityMounts) == 0 &&
-		len(p.BlockCfg.AllowHostRootMounts) == 0 &&
-		len(p.BlockCfg.IgnoreMounts) == 0 &&
-		p.BlockCfg.DiskNamePrefix == "" {
-		return DefaultBlockConfig()
+	cfg := p.BlockCfg
+	if !fusefs.IsSafeDiskPrefix(cfg.DiskNamePrefix) {
+		cfg.DiskNamePrefix = "vd"
 	}
-	return p.BlockCfg
+	return cfg
 }
 
 func (p *Plugin) logf(format string, args ...any) {
@@ -241,129 +196,128 @@ func (p *Plugin) Configure(_ context.Context, _, _, _ string) (api.EventMask, er
 	return api.ParseEventMask("CreateContainer,UpdateContainer,RemoveContainer,RemovePodSandbox")
 }
 
-// Synchronize reconciles stale pod directories, stale per-container subdirectories,
-// and stale state JSON files against live pods and containers.
+// Synchronize reconciles state.slab against the runtime's live containers:
+// records of vanished containers are dropped, and live opted-in containers
+// without a record (e.g. created by a pre-slab plugin version) are registered
+// so their FUSE views keep working across upgrades. It also prunes legacy
+// pods/ and state/ directories left by older versions.
 func (p *Plugin) Synchronize(_ context.Context, pods []*api.PodSandbox, containers []*api.Container) ([]*api.ContainerUpdate, error) {
+	w, err := p.slab()
+	if err != nil {
+		p.recordError()
+		return nil, err
+	}
+	podByID := make(map[string]*api.PodSandbox, len(pods))
 	liveKeys := make(map[string]bool, len(pods))
-	liveUIDs := make(map[string]bool, len(pods))
-	sandboxToPodKey := make(map[string]string, len(pods))
-	sandboxToPodUID := make(map[string]string, len(pods))
-	uidToPodKey := make(map[string]string, len(pods))
-
 	for _, pod := range pods {
 		if pod == nil {
 			continue
 		}
-		pk := podKey(pod)
-		liveKeys[pk] = true
-		if pod.GetId() != "" {
-			sandboxToPodKey[pod.GetId()] = pk
-		}
-		if pod.GetUid() != "" {
-			liveUIDs[pod.GetUid()] = true
-			uidToPodKey[pod.GetUid()] = pk
-			if pod.GetId() != "" {
-				sandboxToPodUID[pod.GetId()] = pod.GetUid()
-			}
-		}
+		podByID[pod.GetId()] = pod
+		liveKeys[podKey(pod)] = true
 	}
-
-	liveCtrKeysByPod := make(map[string]map[string]bool)
-	liveCtrIDsByUID := make(map[string]map[string]bool)
+	live := make(map[string]bool, len(containers))
+	liveCtrKeys := make(map[string]bool, len(containers))
+	registered := 0
 	for _, ctr := range containers {
 		if ctr == nil {
 			continue
 		}
-		sbID := ctr.GetPodSandboxId()
-		if pk := sandboxToPodKey[sbID]; pk != "" {
-			if liveCtrKeysByPod[pk] == nil {
-				liveCtrKeysByPod[pk] = make(map[string]bool)
-			}
-			liveCtrKeysByPod[pk][containerKey(ctr)] = true
+		id := containerIdentifier(ctr)
+		live[id] = true
+		liveCtrKeys[containerKey(ctr)] = true
+		pod := podByID[ctr.GetPodSandboxId()]
+		if pod == nil || !p.isEnabled(pod, ctr) || !fusefs.IsValidPodUID(pod.GetUid()) {
+			continue
 		}
-		if uid := sandboxToPodUID[sbID]; uid != "" {
-			cid := containerIdentifier(ctr)
-			if liveCtrIDsByUID[uid] == nil {
-				liveCtrIDsByUID[uid] = make(map[string]bool)
-			}
-			liveCtrIDsByUID[uid][cid] = true
+		if _, ok := w.Get(id); ok {
+			continue
 		}
+		var res *api.LinuxResources
+		if ctr.GetLinux() != nil {
+			res = ctr.GetLinux().GetResources()
+		}
+		rec := p.buildRecord(pod, ctr, res)
+		if ctr.GetCreatedAt() > 0 {
+			rec.StartTimeNS = ctr.GetCreatedAt()
+		} else {
+			rec.StartTimeNS = 0 // FUSE falls back to the cgroup creation time
+		}
+		if _, err := w.Upsert(&rec); err != nil {
+			p.recordError()
+			p.logf("Synchronize: register container %s: %v", id, err)
+			continue
+		}
+		registered++
 	}
-
-	podsDir := filepath.Join(p.runtimeRoot(), "pods")
-	if entries, err := os.ReadDir(podsDir); err == nil {
-		for _, e := range entries {
-			if !e.IsDir() {
-				continue
-			}
-			pk := e.Name()
-			if !liveKeys[pk] {
-				_ = os.RemoveAll(filepath.Join(podsDir, pk))
-				continue
-			}
-			unlock := p.lockPod(pk)
-			podSubDir := filepath.Join(podsDir, pk)
-			if subEntries, subErr := os.ReadDir(podSubDir); subErr == nil {
-				liveCtrs := liveCtrKeysByPod[pk]
-				for _, ce := range subEntries {
-					if ce.IsDir() && isValidContainerKey(ce.Name()) && !liveCtrs[ce.Name()] {
-						_ = os.RemoveAll(filepath.Join(podSubDir, ce.Name()))
-					}
-				}
-			}
-			unlock()
-		}
-	}
-
-	stateDir := filepath.Join(p.runtimeRoot(), "state")
-	if entries, err := os.ReadDir(stateDir); err == nil {
-		for _, e := range entries {
-			if e.IsDir() {
-				continue
-			}
-			uid := strings.TrimSuffix(e.Name(), ".json")
-			if uid == e.Name() {
-				continue
-			}
-			if !liveUIDs[uid] {
-				_ = os.Remove(filepath.Join(stateDir, e.Name()))
-				continue
-			}
-			p.reconcileLivePodState(stateDir, uid, uidToPodKey[uid], liveCtrIDsByUID[uid])
-		}
+	removed := w.Retain(func(rec *fusefs.ContainerRecord) bool { return live[rec.ContainerID] })
+	p.pruneLegacyDirs(liveKeys, liveCtrKeys)
+	if registered > 0 || removed > 0 {
+		p.logf("Synchronize: registered=%d removed=%d active=%d", registered, removed, w.Len())
 	}
 	return nil, nil
 }
 
-func (p *Plugin) reconcileLivePodState(stateDir, uid, podKeyHint string, liveCtrIDs map[string]bool) {
-	pk := podKeyHint
-	if pk == "" {
-		pk = podKeyFromRaw(uid)
-	}
-	unlock := p.lockPod(pk)
-	defer unlock()
-
-	st, ok := p.stateStore().Lookup(uid)
-	if !ok || len(st.Containers) == 0 || st.PodKey == "" {
-		return
-	}
-	changed := false
-	for cid := range st.Containers {
-		if !liveCtrIDs[cid] {
-			delete(st.Containers, cid)
-			changed = true
+// pruneLegacyDirs removes v0.2 per-Pod tmpfs views of dead Pods/containers
+// (views of live containers stay: their bind mounts still reference them) and
+// the obsolete per-Pod JSON state directory.
+func (p *Plugin) pruneLegacyDirs(liveKeys, liveCtrKeys map[string]bool) {
+	podsDir := filepath.Join(p.runtimeRoot(), "pods")
+	entries, err := os.ReadDir(podsDir)
+	if err == nil {
+		for _, e := range entries {
+			if !e.IsDir() || !isValidPodKey(e.Name()) {
+				continue
+			}
+			podDir := filepath.Join(podsDir, e.Name())
+			if !liveKeys[e.Name()] {
+				_ = os.RemoveAll(podDir)
+				continue
+			}
+			subs, _ := os.ReadDir(podDir)
+			for _, ce := range subs {
+				if ce.IsDir() && isValidContainerKey(ce.Name()) && !liveCtrKeys[ce.Name()] {
+					_ = os.RemoveAll(filepath.Join(podDir, ce.Name()))
+				}
+			}
+		}
+		if rest, _ := os.ReadDir(podsDir); len(rest) == 0 {
+			_ = os.Remove(podsDir)
 		}
 	}
-	if !changed {
-		return
-	}
-	syncTopLevelFallbackFromContainers(&st)
-	_ = fusefs.SavePodState(stateDir, st)
+	_ = os.RemoveAll(filepath.Join(p.runtimeRoot(), "state"))
 }
 
-// CreateContainer intercepts opted-in containers, prepares isolated per-container
-// static sysfs/proc views and block-device mappings, persists Pod/Container state,
-// and injects an OCI CreateContainer hook (--oci-hook) with --pod-key and --container-key.
+// buildRecord resolves the policy, annotations and resources of ctr into a
+// slab record (without StartTimeNS).
+func (p *Plugin) buildRecord(pod *api.PodSandbox, ctr *api.Container, res *api.LinuxResources) fusefs.ContainerRecord {
+	rounding := p.resolveCPURounding(pod, ctr)
+	cpuOverride := p.resolveCPUOverride(pod, ctr)
+	topoMode := p.resolveTopologyMode(pod, ctr)
+	limit := cpuLimitFromLinuxResourcesOpts(res, rounding, p.resolveCPUFallbackRequests(pod, ctr))
+	var linuxDevs []*api.LinuxDevice
+	if ctr.GetLinux() != nil {
+		linuxDevs = ctr.GetLinux().GetDevices()
+	}
+	cfg := p.blockConfig()
+	return fusefs.ContainerRecord{
+		ContainerID:      containerIdentifier(ctr),
+		PodUID:           pod.GetUid(),
+		CPULimit:         limit,
+		CPUOverride:      cpuOverride,
+		MemOverrideBytes: p.resolveMemOverride(pod, ctr),
+		CPURounding:      rounding,
+		Scope:            p.resolveScope(pod, ctr),
+		TopologyMode:     fusefs.ParseTopologyMode(topoMode),
+		Modules:          p.resolveModules(pod, ctr),
+		CPUSet:           extractEffectiveHostCPUSet(res, topoMode, cpuOverride, limit),
+		BlockDevices:     DiscoverBlockDevicesWithConfig(ctr.GetMounts(), linuxDevs, cfg),
+		DiskPrefix:       cfg.DiskNamePrefix,
+	}
+}
+
+// CreateContainer registers opted-in containers in state.slab and injects an
+// OCI CreateContainer hook that bind-mounts the FUSE views into the container.
 func (p *Plugin) CreateContainer(_ context.Context, pod *api.PodSandbox, ctr *api.Container) (*api.ContainerAdjustment, []*api.ContainerUpdate, error) {
 	if p.Metrics != nil {
 		p.Metrics.CreateContainer.Add(1)
@@ -388,185 +342,49 @@ func (p *Plugin) CreateContainer(_ context.Context, pod *api.PodSandbox, ctr *ap
 		return adjust, nil, nil
 	}
 
-	rounding := p.resolveCPURounding(pod, ctr)
-	fallbackReq := p.resolveCPUFallbackRequests(pod, ctr)
-	cpuOverride := p.resolveCPUOverride(pod, ctr)
-	memOverride := p.resolveMemOverride(pod, ctr)
-	scope := p.resolveScope(pod, ctr)
-	topoMode := p.resolveTopologyMode(pod, ctr)
-	mods := p.resolveModules(pod, ctr)
-
+	if !fusefs.IsValidPodUID(pod.GetUid()) || !fusefs.IsValidContainerID(containerIdentifier(ctr)) {
+		p.recordError()
+		return nil, nil, fmt.Errorf("refusing unsafe Pod UID %q / container ID %q", pod.GetUid(), containerIdentifier(ctr))
+	}
+	w, err := p.slab()
+	if err != nil {
+		p.recordError()
+		return nil, nil, fmt.Errorf("open state slab: %w", err)
+	}
 	var res *api.LinuxResources
 	if ctr.GetLinux() != nil {
 		res = ctr.GetLinux().GetResources()
 	}
-	numCPUs := cpuLimitFromLinuxResourcesOpts(res, rounding, fallbackReq)
-	if cpuOverride > 0 {
-		numCPUs = cpuOverride
-	}
-	if numCPUs < 1 {
-		numCPUs = min(runtime.NumCPU(), fusefs.MaxVirtualCPUs)
+	rec := p.buildRecord(pod, ctr, res)
+	rec.StartTimeNS = time.Now().UnixNano()
+	if _, err := w.Upsert(&rec); err != nil {
+		p.recordError()
+		return nil, nil, fmt.Errorf("register container %s/%s/%s: %w", pod.GetNamespace(), pod.GetName(), ctr.GetName(), err)
 	}
 
-	cpusetIDs := extractEffectiveHostCPUSet(res, topoMode, cpuOverride, numCPUs)
-
-	key := podKey(pod)
 	cKey := containerKey(ctr)
-	ctrID := containerIdentifier(ctr)
-
-	unlock := p.lockPod(key)
-	defer unlock()
-
-	viewDir := filepath.Join(p.runtimeRoot(), "pods", key, cKey)
-	var linuxDevs []*api.LinuxDevice
-	if ctr.GetLinux() != nil {
-		linuxDevs = ctr.GetLinux().GetDevices()
-	}
-	blockDevs := DiscoverBlockDevicesWithConfig(ctr.GetMounts(), linuxDevs, p.blockConfig())
-
-	if err := p.writeContainerViews(viewDir, pod, numCPUs, cpusetIDs, topoMode, mods, blockDevs); err != nil {
-		p.recordError()
-		return nil, nil, err
-	}
-
-	stateDir := filepath.Join(p.runtimeRoot(), "state")
-	nowNS := time.Now().UnixNano()
-	st, ok := p.stateStore().Lookup(pod.GetUid())
-	if !ok {
-		st = fusefs.PodState{
-			PodUID: pod.GetUid(),
-			PodKey: key,
-		}
-	}
-	if st.PodKey == "" {
-		st.PodKey = key
-	}
-	if st.Containers == nil {
-		st.Containers = make(map[string]fusefs.ContainerState)
-	}
-	if len(st.Containers) == 0 || st.ContainerID == "" || st.ContainerID == ctrID {
-		st.ContainerID = ctrID
-		st.StartTimeNS = nowNS
-		st.CPULimit = numCPUs
-		st.BlockDevices = blockDevs
-	}
-	st.Containers[ctrID] = fusefs.ContainerState{
-		ContainerID:      ctrID,
-		ContainerName:    ctr.GetName(),
-		ContainerKey:     cKey,
-		StartTimeNS:      nowNS,
-		CPULimit:         numCPUs,
-		CPUOverride:      cpuOverride,
-		MemOverrideBytes: memOverride,
-		CPURounding:      rounding,
-		Scope:            scope,
-		TopologyMode:     topoMode,
-		BlockDevices:     blockDevs,
-	}
-	if err := fusefs.SavePodState(stateDir, st); err != nil {
-		p.recordError()
-		return nil, nil, fmt.Errorf("persist pod state for %s/%s: %w", pod.GetNamespace(), pod.GetName(), err)
-	}
-
 	hookBin := p.hookPath()
 	adjust.AddHooks(&api.Hooks{
-		CreateContainer: []*api.Hook{
-			{
-				Path: hookBin,
-				Args: []string{
-					hookBin,
-					"--oci-hook",
-					"--runtime-root=" + p.runtimeRoot(),
-					"--pod-key=" + key,
-					"--container-key=" + cKey,
-				},
+		CreateContainer: []*api.Hook{{
+			Path: hookBin,
+			Args: []string{
+				hookBin,
+				"--oci-hook",
+				"--runtime-root=" + p.runtimeRoot(),
+				"--container-key=" + cKey,
+				"--modules=" + rec.Modules.Hex(),
 			},
-		},
+		}},
 	})
 
-	p.logf("Configured resource view hook pod=%s/%s container=%s ctrKey=%s cpus=%d scope=%s topo=%s blockDevs=%d singleProcessOOM=%v",
-		pod.GetNamespace(), pod.GetName(), ctr.GetName(), cKey, numCPUs, scope, topoMode, len(blockDevs), singleOOM)
+	p.logf("Configured resource view pod=%s/%s container=%s ctrKey=%s cpus=%d scope=%s topo=%s modules=%s blockDevs=%d singleProcessOOM=%v",
+		pod.GetNamespace(), pod.GetName(), ctr.GetName(), cKey, rec.VirtualCPUs(), rec.Scope, rec.TopologyMode, rec.Modules, len(rec.BlockDevices), singleOOM)
 	return adjust, nil, nil
 }
 
-func (p *Plugin) writeContainerViews(
-	viewDir string,
-	pod *api.PodSandbox,
-	numCPUs int,
-	cpusetIDs []int,
-	topoMode string,
-	mods map[string]bool,
-	blockDevs []fusefs.BlockDevice,
-) error {
-	if err := os.MkdirAll(viewDir, 0o755); err != nil {
-		return fmt.Errorf("mkdir container view %s: %w", viewDir, err)
-	}
-	sysCPUDir := filepath.Join(viewDir, "sys-cpu")
-	sysNodeDir := filepath.Join(viewDir, "sys-node")
-	sysBlockDir := filepath.Join(viewDir, "sys-block")
-	partitionsFile := filepath.Join(viewDir, "partitions")
-	hookManifestFile := filepath.Join(viewDir, "hook.json")
-
-	if err := p.writeCPUNodeViews(sysCPUDir, sysNodeDir, pod, numCPUs, cpusetIDs, topoMode, mods); err != nil {
-		return err
-	}
-	if mods["sys-block"] {
-		if err := WriteSysBlock(sysBlockDir, blockDevs); err != nil {
-			return fmt.Errorf("prepare sys-block for %s/%s: %w", pod.GetNamespace(), pod.GetName(), err)
-		}
-	}
-	if mods["partitions"] {
-		if err := WriteProcPartitions(partitionsFile, blockDevs); err != nil {
-			return fmt.Errorf("prepare partitions for %s/%s: %w", pod.GetNamespace(), pod.GetName(), err)
-		}
-	}
-	if err := WriteHookManifest(hookManifestFile, HookManifest{Modules: mods}); err != nil {
-		return fmt.Errorf("prepare hook manifest for %s/%s: %w", pod.GetNamespace(), pod.GetName(), err)
-	}
-	return nil
-}
-
-func (p *Plugin) writeCPUNodeViews(
-	sysCPUDir, sysNodeDir string,
-	pod *api.PodSandbox,
-	numCPUs int,
-	cpusetIDs []int,
-	topoMode string,
-	mods map[string]bool,
-) error {
-	wantCPU := mods["sys-cpu"]
-	wantNode := mods["sys-node"]
-	if !wantCPU && !wantNode {
-		return nil
-	}
-	if topoMode == "host" && len(cpusetIDs) > 0 {
-		if err := WriteSysTopologyHost(sysCPUDir, sysNodeDir, p.hostSysCPU(), p.hostSysNode(), cpusetIDs); err != nil {
-			return fmt.Errorf("prepare host topology for %s/%s: %w", pod.GetNamespace(), pod.GetName(), err)
-		}
-		if !wantCPU {
-			_ = os.RemoveAll(sysCPUDir)
-		}
-		if !wantNode {
-			_ = os.RemoveAll(sysNodeDir)
-		}
-		return nil
-	}
-	if wantCPU {
-		if err := WriteSysCPU(sysCPUDir, p.hostSysCPU(), numCPUs); err != nil {
-			return fmt.Errorf("prepare sys-cpu for %s/%s: %w", pod.GetNamespace(), pod.GetName(), err)
-		}
-	}
-	if wantNode {
-		if err := WriteSysNode(sysNodeDir, numCPUs); err != nil {
-			return fmt.Errorf("prepare sys-node for %s/%s: %w", pod.GetNamespace(), pod.GetName(), err)
-		}
-	}
-	return nil
-}
-
-// UpdateContainer refreshes static sys-cpu and sys-node topologies in place for
-// the target container when Kubernetes In-Place Pod Vertical Scaling changes or
-// removes a container's CPU limit.
+// UpdateContainer refreshes the container's record in place when In-Place Pod
+// Vertical Scaling changes its CPU limit or cpuset. Mounted FUSE views pick up
+// the change on their next read; nothing is rewritten on disk.
 func (p *Plugin) UpdateContainer(_ context.Context, pod *api.PodSandbox, ctr *api.Container, r *api.LinuxResources) ([]*api.ContainerUpdate, error) {
 	if p.Metrics != nil {
 		p.Metrics.UpdateContainer.Add(1)
@@ -574,190 +392,56 @@ func (p *Plugin) UpdateContainer(_ context.Context, pod *api.PodSandbox, ctr *ap
 	if pod == nil || ctr == nil || !p.isEnabled(pod, ctr) {
 		return nil, nil
 	}
-
-	rounding := p.resolveCPURounding(pod, ctr)
-	fallbackReq := p.resolveCPUFallbackRequests(pod, ctr)
-	cpuOverride := p.resolveCPUOverride(pod, ctr)
-	topoMode := p.resolveTopologyMode(pod, ctr)
-	mods := p.resolveModules(pod, ctr)
-
-	numCPUs, cpusetIDs := p.resolveUpdatedCPUs(ctr, r, rounding, fallbackReq, cpuOverride, topoMode)
-	if numCPUs < 1 {
-		return nil, nil
-	}
-
-	key := podKey(pod)
-	cKey := containerKey(ctr)
-	ctrID := containerIdentifier(ctr)
-
-	unlock := p.lockPod(key)
-	defer unlock()
-
-	viewDir := filepath.Join(p.runtimeRoot(), "pods", key, cKey)
-	if _, err := os.Stat(viewDir); err != nil {
-		return nil, nil
-	}
-
-	sysCPUDir := filepath.Join(viewDir, "sys-cpu")
-	sysNodeDir := filepath.Join(viewDir, "sys-node")
-	if err := p.writeCPUNodeViews(sysCPUDir, sysNodeDir, pod, numCPUs, cpusetIDs, topoMode, mods); err != nil {
+	w, err := p.slab()
+	if err != nil {
 		p.recordError()
 		return nil, err
 	}
-
-	stateDir := filepath.Join(p.runtimeRoot(), "state")
-	if st, ok := p.stateStore().Lookup(pod.GetUid()); ok {
-		if st.Containers == nil {
-			st.Containers = make(map[string]fusefs.ContainerState)
-		}
-		if cs, exists := st.Containers[ctrID]; exists {
-			cs.CPULimit = numCPUs
-			cs.CPUOverride = cpuOverride
-			cs.CPURounding = rounding
-			cs.TopologyMode = topoMode
-			st.Containers[ctrID] = cs
-		} else {
-			st.Containers[ctrID] = fusefs.ContainerState{
-				ContainerID:   ctrID,
-				ContainerName: ctr.GetName(),
-				ContainerKey:  cKey,
-				StartTimeNS:   st.StartTimeNS,
-				CPULimit:      numCPUs,
-				CPUOverride:   cpuOverride,
-				CPURounding:   rounding,
-				Scope:         p.resolveScope(pod, ctr),
-				TopologyMode:  topoMode,
-			}
-		}
-		if st.ContainerID == "" || st.ContainerID == ctrID {
-			st.ContainerID = ctrID
-			st.CPULimit = numCPUs
-		}
-		if err := fusefs.SavePodState(stateDir, st); err != nil {
-			p.recordError()
-			return nil, fmt.Errorf("update pod state for %s/%s: %w", pod.GetNamespace(), pod.GetName(), err)
+	rec, ok := w.Get(containerIdentifier(ctr))
+	if !ok {
+		return nil, nil
+	}
+	res := r
+	if res == nil || res.GetCpu() == nil {
+		res = nil
+		if ctr.GetLinux() != nil {
+			res = ctr.GetLinux().GetResources()
 		}
 	}
-	p.logf("Updated resource view after in-place resize pod=%s/%s container=%s ctrKey=%s cpus=%d",
-		pod.GetNamespace(), pod.GetName(), ctr.GetName(), cKey, numCPUs)
+	rounding := p.resolveCPURounding(pod, ctr)
+	cpuOverride := p.resolveCPUOverride(pod, ctr)
+	topoMode := p.resolveTopologyMode(pod, ctr)
+	rec.CPURounding = rounding
+	rec.CPUOverride = cpuOverride
+	rec.TopologyMode = fusefs.ParseTopologyMode(topoMode)
+	rec.CPULimit = cpuLimitFromLinuxResourcesOpts(res, rounding, p.resolveCPUFallbackRequests(pod, ctr))
+	rec.CPUSet = extractEffectiveHostCPUSet(res, topoMode, cpuOverride, rec.CPULimit)
+	if _, err := w.Upsert(&rec); err != nil {
+		p.recordError()
+		return nil, fmt.Errorf("update container %s/%s/%s: %w", pod.GetNamespace(), pod.GetName(), ctr.GetName(), err)
+	}
+	p.logf("Updated resource view after in-place resize pod=%s/%s container=%s cpus=%d",
+		pod.GetNamespace(), pod.GetName(), ctr.GetName(), rec.VirtualCPUs())
 	return nil, nil
 }
 
-func (p *Plugin) resolveUpdatedCPUs(
-	ctr *api.Container,
-	r *api.LinuxResources,
-	rounding fusefs.CPURounding,
-	fallbackReq bool,
-	cpuOverride int,
-	topoMode string,
-) (numCPUs int, cpusetIDs []int) {
-	if cpuOverride > 0 {
-		return cpuOverride, nil
-	}
-	if r != nil && r.GetCpu() != nil {
-		numCPUs = cpuLimitFromLinuxResourcesOpts(r, rounding, fallbackReq)
-		if numCPUs < 1 {
-			// Quota/cpuset explicitly cleared -> fall back to host CPU count.
-			numCPUs = min(runtime.NumCPU(), fusefs.MaxVirtualCPUs)
-		}
-		return numCPUs, extractEffectiveHostCPUSet(r, topoMode, cpuOverride, numCPUs)
-	}
-	var ctrRes *api.LinuxResources
-	if ctr.GetLinux() != nil {
-		ctrRes = ctr.GetLinux().GetResources()
-	}
-	numCPUs = cpuLimitFromLinuxResourcesOpts(ctrRes, rounding, fallbackReq)
-	if numCPUs < 1 {
-		numCPUs = min(runtime.NumCPU(), fusefs.MaxVirtualCPUs)
-	}
-	return numCPUs, extractEffectiveHostCPUSet(ctrRes, topoMode, cpuOverride, numCPUs)
-}
-
-// RemoveContainer cleans up the removed container's view directory and removes its
-// ContainerState entry from PodState while preserving sibling containers.
+// RemoveContainer unregisters the container, preserving its Pod siblings.
 func (p *Plugin) RemoveContainer(_ context.Context, pod *api.PodSandbox, ctr *api.Container) error {
 	if p.Metrics != nil {
 		p.Metrics.RemoveContainer.Add(1)
 	}
-	if pod == nil || ctr == nil {
+	if pod == nil || ctr == nil || containerIdentifier(ctr) == "" {
 		return nil
 	}
-	if ctr.GetId() == "" && ctr.GetName() == "" {
-		return nil
+	if w, err := p.slab(); err == nil {
+		w.Delete(containerIdentifier(ctr))
 	}
-
-	key := podKey(pod)
-	cKey := containerKey(ctr)
-	ctrID := containerIdentifier(ctr)
-
-	unlock := p.lockPod(key)
-	defer unlock()
-
-	podDir := filepath.Join(p.runtimeRoot(), "pods", key)
-	stateDir := filepath.Join(p.runtimeRoot(), "state")
-
-	st, hasState := p.stateStore().Lookup(pod.GetUid())
-	if !hasState {
-		_ = os.RemoveAll(filepath.Join(podDir, cKey))
-		return nil
-	}
-
-	matchedID := ""
-	var matchedState fusefs.ContainerState
-	if cs, exists := st.Containers[ctrID]; exists {
-		matchedID = ctrID
-		matchedState = cs
-	} else if ctr.GetName() != "" {
-		for id, cs := range st.Containers {
-			if cs.ContainerName == ctr.GetName() {
-				matchedID = id
-				matchedState = cs
-				break
-			}
-		}
-	}
-
-	if matchedID != "" {
-		if matchedState.ContainerKey != "" && isValidContainerKey(matchedState.ContainerKey) {
-			_ = os.RemoveAll(filepath.Join(podDir, matchedState.ContainerKey))
-		}
-		if ctr.GetId() != "" {
-			_ = os.RemoveAll(filepath.Join(podDir, cKey))
-		}
-		delete(st.Containers, matchedID)
-		if st.ContainerID == matchedID {
-			syncTopLevelFallbackFromContainers(&st)
-		}
-		if err := fusefs.SavePodState(stateDir, st); err != nil {
-			p.recordError()
-			return fmt.Errorf("save pod state after removing container %s: %w", matchedID, err)
-		}
-	} else if ctr.GetId() != "" {
-		_ = os.RemoveAll(filepath.Join(podDir, cKey))
-	}
+	// v0.2 per-container tmpfs view (no-op for containers created by v1).
+	_ = os.RemoveAll(filepath.Join(p.runtimeRoot(), "pods", podKey(pod), containerKey(ctr)))
 	return nil
 }
 
-func syncTopLevelFallbackFromContainers(st *fusefs.PodState) {
-	if len(st.Containers) == 0 {
-		st.ContainerID = ""
-		st.CPULimit = 0
-		st.BlockDevices = nil
-		return
-	}
-	keys := make([]string, 0, len(st.Containers))
-	for k := range st.Containers {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	primary := st.Containers[keys[0]]
-	st.ContainerID = primary.ContainerID
-	st.StartTimeNS = primary.StartTimeNS
-	st.CPULimit = primary.CPULimit
-	st.BlockDevices = primary.BlockDevices
-}
-
-// RemovePodSandbox cleans up per-Pod static sysfs views and state metadata.
+// RemovePodSandbox unregisters every container of the Pod.
 func (p *Plugin) RemovePodSandbox(_ context.Context, pod *api.PodSandbox) error {
 	if p.Metrics != nil {
 		p.Metrics.RemovePod.Add(1)
@@ -765,12 +449,10 @@ func (p *Plugin) RemovePodSandbox(_ context.Context, pod *api.PodSandbox) error 
 	if pod == nil {
 		return nil
 	}
-	key := podKey(pod)
-	unlock := p.lockPod(key)
-	defer unlock()
-
-	_ = os.RemoveAll(filepath.Join(p.runtimeRoot(), "pods", key))
-	fusefs.DeletePodState(filepath.Join(p.runtimeRoot(), "state"), pod.GetUid())
+	if w, err := p.slab(); err == nil {
+		w.DeletePod(pod.GetUid())
+	}
+	_ = os.RemoveAll(filepath.Join(p.runtimeRoot(), "pods", podKey(pod)))
 	return nil
 }
 
@@ -897,67 +579,10 @@ func (p *Plugin) resolveTopologyMode(pod *api.PodSandbox, ctr *api.Container) st
 	return "virtual"
 }
 
-func (p *Plugin) resolveModules(pod *api.PodSandbox, ctr *api.Container) map[string]bool {
-	mods := make(map[string]bool, len(allModules))
-	for _, m := range allModules {
-		mods[m] = true
-	}
-	if p.Policy.DisableLoadAvg {
-		mods["loadavg"] = false
-	}
-	for _, raw := range p.Policy.DisabledModules {
-		m := strings.ToLower(strings.TrimSpace(raw))
-		if validModulesSet[m] {
-			mods[m] = false
-		}
-	}
-
-	rawAnn, ok := getContainerOrPodAnnotation(pod, ctr, AnnotationModules, AnnotationModulesPrefix)
-	if !ok {
-		return mods
-	}
-
-	parts := strings.Split(rawAnn, ",")
-	tokens := make([]string, 0, len(parts))
-	hasToggle := false
-	for _, part := range parts {
-		tok := strings.ToLower(strings.TrimSpace(part))
-		if tok == "" {
-			continue
-		}
-		if strings.HasPrefix(tok, "+") || strings.HasPrefix(tok, "-") {
-			hasToggle = true
-		}
-		tokens = append(tokens, tok)
-	}
-	if len(tokens) == 0 {
-		return mods
-	}
-
-	if hasToggle {
-		for _, tok := range tokens {
-			if name, cut := strings.CutPrefix(tok, "-"); cut {
-				if validModulesSet[name] {
-					mods[name] = false
-				}
-			} else if name, cut := strings.CutPrefix(tok, "+"); cut {
-				if validModulesSet[name] {
-					mods[name] = true
-				}
-			} else if validModulesSet[tok] {
-				mods[tok] = true
-			}
-		}
-		return mods
-	}
-
-	for _, m := range allModules {
-		mods[m] = false
-	}
-	for _, tok := range tokens {
-		if validModulesSet[tok] {
-			mods[tok] = true
-		}
+func (p *Plugin) resolveModules(pod *api.PodSandbox, ctr *api.Container) fusefs.Modules {
+	mods := fusefs.DisableModules(fusefs.ModAll, p.Policy.DisabledModules)
+	if raw, ok := getContainerOrPodAnnotation(pod, ctr, AnnotationModules, AnnotationModulesPrefix); ok {
+		mods = fusefs.ApplyModuleSpec(mods, raw)
 	}
 	return mods
 }

@@ -29,11 +29,8 @@ import (
 
 func TestDefaultBlockConfig(t *testing.T) {
 	cfg := DefaultBlockConfig()
-	if len(cfg.PriorityMounts) != 2 || cfg.PriorityMounts[0] != "/mnt/.devbox-rootdisk" || cfg.PriorityMounts[1] != "/mnt/.devbox-docker" {
-		t.Fatalf("unexpected PriorityMounts: %+v", cfg.PriorityMounts)
-	}
-	if len(cfg.AllowHostRootMounts) != 2 || cfg.DiskNamePrefix != "vd" {
-		t.Fatalf("unexpected DefaultBlockConfig: %+v", cfg)
+	if len(cfg.PriorityMounts) != 0 || len(cfg.AllowHostRootMounts) != 0 || len(cfg.IgnoreMounts) != 0 || cfg.DiskNamePrefix != "vd" {
+		t.Fatalf("DefaultBlockConfig must be neutral: %+v", cfg)
 	}
 }
 
@@ -111,18 +108,18 @@ func TestDiscoverBlockDevicesWithConfigAndRawBlockPVC(t *testing.T) {
 		{Source: "/var/lib/kubelet/tmpfs", Destination: "/mnt/tmpfs"},
 		{Source: "/var/lib/kubelet/ignored", Destination: "/mnt/skipme"},
 		{Source: "/var/lib/kubelet/data", Destination: "/mnt/data"},
-		{Source: "/var/lib/kubelet/rootdisk", Destination: "/mnt/.devbox-rootdisk"},
+		{Source: "/var/lib/kubelet/rootdisk", Destination: "/mnt/host-data"},
 	}
 	devices := []*api.LinuxDevice{
-		{Path: "/dev/null", Type: "c", Major: 1, Minor: 3},            // char device ignored
-		{Path: "/dev/host-root", Type: "b", Major: 8, Minor: 1},       // host root device ignored
-		{Path: "/dev/dup-data", Type: "b", Major: 252, Minor: 0},      // deduplicated against /mnt/data
-		{Path: "/dev/raw-pvc", Type: "b", Major: 252, Minor: 17},      // Raw Block PVC (partition -> whole 252:16)
+		{Path: "/dev/null", Type: "c", Major: 1, Minor: 3},       // char device ignored
+		{Path: "/dev/host-root", Type: "b", Major: 8, Minor: 1},  // host root device ignored
+		{Path: "/dev/dup-data", Type: "b", Major: 252, Minor: 0}, // deduplicated against /mnt/data
+		{Path: "/dev/raw-pvc", Type: "b", Major: 252, Minor: 17}, // Raw Block PVC (partition -> whole 252:16)
 	}
 
 	cfg := BlockConfig{
-		PriorityMounts:      []string{"/mnt/data", "/mnt/.devbox-rootdisk"},
-		AllowHostRootMounts: []string{"/mnt/.devbox-rootdisk"},
+		PriorityMounts:      []string{"/mnt/data", "/mnt/host-data"},
+		AllowHostRootMounts: []string{"/mnt/host-data"},
 		IgnoreMounts:        []string{"/mnt/skipme"},
 		DiskNamePrefix:      "xv",
 	}
@@ -133,16 +130,16 @@ func TestDiscoverBlockDevicesWithConfigAndRawBlockPVC(t *testing.T) {
 	}
 
 	// Priority 0: /mnt/data -> xva (252:0, exclusive=true, sectorSize=4096)
-	if got[0].Name != "xva" || got[0].MountDest != "/mnt/data" || got[0].Major != 252 || got[0].Minor != 0 ||
+	if got[0].Name != "xva" || got[0].Major != 252 || got[0].Minor != 0 ||
 		got[0].Sectors != 204800 || got[0].HwSectorSize != 4096 || !got[0].Exclusive {
 		t.Fatalf("unexpected device[0]: %+v", got[0])
 	}
-	// Priority 1: /mnt/.devbox-rootdisk -> xvb (allowlisted host root 8:0, exclusive=false)
-	if got[1].Name != "xvb" || got[1].MountDest != "/mnt/.devbox-rootdisk" || got[1].Major != 8 || got[1].Minor != 0 || got[1].Exclusive {
+	// Priority 1: /mnt/host-data -> xvb (allowlisted host root 8:0, exclusive=false)
+	if got[1].Name != "xvb" || got[1].Major != 8 || got[1].Minor != 0 || got[1].Exclusive {
 		t.Fatalf("unexpected device[1]: %+v", got[1])
 	}
 	// Priority default: Raw Block PVC /dev/raw-pvc -> xvc (resolved to whole 252:16, isPart=true -> exclusive=false)
-	if got[2].Name != "xvc" || got[2].MountDest != "/dev/raw-pvc" || got[2].Major != 252 || got[2].Minor != 16 || got[2].Sectors != 102400 || got[2].Exclusive {
+	if got[2].Name != "xvc" || got[2].Major != 252 || got[2].Minor != 16 || got[2].Sectors != 102400 || got[2].Exclusive {
 		t.Fatalf("unexpected device[2]: %+v", got[2])
 	}
 }

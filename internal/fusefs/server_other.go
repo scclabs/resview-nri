@@ -23,22 +23,12 @@ import "errors"
 var errFuseLinuxOnly = errors.New("resview-nri FUSE server is supported on Linux only")
 
 // EnsureFuseDaemon is Linux-only.
-func EnsureFuseDaemon(string, string, string, func(string, ...any)) error {
-	return errFuseLinuxOnly
-}
-
-// EnsureFuseDaemonWithOptions is Linux-only.
-func EnsureFuseDaemonWithOptions(string, string, string, FuseOptions, func(string, ...any)) error {
+func EnsureFuseDaemon(string, string, string, FuseOptions, func(string, ...any)) error {
 	return errFuseLinuxOnly
 }
 
 // RunDetachedFuse is Linux-only.
-func RunDetachedFuse(string, string, bool, func(string, ...any)) error {
-	return errFuseLinuxOnly
-}
-
-// RunDetachedFuseWithOptions is Linux-only.
-func RunDetachedFuseWithOptions(string, string, bool, FuseOptions, func(string, ...any)) error {
+func RunDetachedFuse(string, string, bool, FuseOptions, func(string, ...any)) error {
 	return errFuseLinuxOnly
 }
 

@@ -14,20 +14,21 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-// Command resview-nri is a zero-port containerd and CRI-O NRI plugin (index 05)
-// that virtualizes container-scoped views for `free`, `lscpu`, `iostat`, `top`,
-// `uptime`, `/proc/loadavg`, `/proc/swaps`, and `/proc/pressure/*` without
-// hostPath volumes or privileged business Pods.
+// Command resview-nri is a zero-port containerd and CRI-O NRI plugin that
+// virtualizes container-scoped views for `free`, `lscpu`, `nproc`, `iostat`,
+// `top`, `uptime`, `/proc/loadavg`, `/proc/swaps`, and `/proc/pressure/*`
+// without hostPath volumes or privileged workload Pods.
 //
 // The same static binary serves six modes:
 //   - default daemon: atomically installs itself to <opt-dir>/bin/resview-nri,
-//     ensures the host-detached --serve-fuse server is running (upgrading live
-//     via SCM_RIGHTS /dev/fuse handoff), runs a FUSE health watchdog, and serves
-//     NRI requests on --socket-path (plus optional --metrics-addr HTTP server).
+//     opens the shared state.slab table, ensures the host-detached --serve-fuse
+//     server is running (upgrading live via SCM_RIGHTS /dev/fuse handoff), runs
+//     a FUSE health watchdog, and serves NRI requests on --socket-path (plus the
+//     --metrics-addr HTTP server when set).
 //   - --serve-fuse: detached host-level read-only FUSE v7 server serving
-//     per-caller Cgroup v2 /proc/* and /sys/block/<dev>/stat (blockstat-vd*).
+//     per-caller cgroup v2 /proc files and per-container sysfs/partitions views.
 //   - --oci-hook: OCI CreateContainer hook invoked by runc/crun to bind-mount
-//     the per-container static sysfs/proc views and FUSE virtual files.
+//     the FUSE views into the container.
 //   - --health-check: verifies NRI readiness file, socket, FUSE handoff ping,
 //     and FUSE meminfo health.
 //   - --status: queries live FUSE server status and NRI status as JSON.
@@ -56,6 +57,7 @@ import (
 	"time"
 
 	"github.com/containerd/nri/pkg/stub"
+	"slices"
 
 	"github.com/scclabs/resview-nri/internal/fusefs"
 	"github.com/scclabs/resview-nri/internal/nri"
@@ -69,6 +71,9 @@ const (
 	defaultPluginName       = "resview-nri"
 	defaultPluginIdx        = "05"
 	defaultFuseWatchdogTick = 30 * time.Second
+	slabLockTimeout         = 30 * time.Second
+
+	defaultExcludeNamespaces = "kube-system,kube-public,kube-node-lease"
 )
 
 type cliConfig struct {
@@ -88,6 +93,7 @@ type cliConfig struct {
 	runtimeRoot         string
 	podKey              string
 	containerKey        string
+	modules             string
 	fuseWorkers         int
 	disableLoadAvg      bool
 	defaultEnabled      bool
@@ -100,19 +106,19 @@ type cliConfig struct {
 	topologyMode        string
 	disabledModules     string
 	priorityMounts      string
+	allowHostRootMounts string
 	ignoreMounts        string
+	diskNamePrefix      string
 	logLevel            string
 	logFormat           string
 	metricsAddr         string
-
-	priorityMountsSet bool
 }
 
 type runtimeDeps struct {
 	pingHandoff func(sockPath string) (string, bool)
 	queryStatus func(sockPath string) (*fusefs.ServerStatus, error)
 	cleanup     func(runtimeRoot, hostBin string, removeBinary bool, logf func(string, ...any)) error
-	runOCIHook  func(stdin io.Reader, runtimeRoot, podKey, ctrKey string) error
+	runOCIHook  func(stdin io.Reader, args nri.HookArgs) error
 	serveFuse   func(runtimeRoot, ver string, takeover bool, opts fusefs.FuseOptions, logf func(string, ...any)) error
 }
 
@@ -121,8 +127,8 @@ func defaultRuntimeDeps() runtimeDeps {
 		pingHandoff: fusefs.PingHandoff,
 		queryStatus: fusefs.QueryStatus,
 		cleanup:     fusefs.CleanupRuntime,
-		runOCIHook:  nri.RunOCIHookContainer,
-		serveFuse:   fusefs.RunDetachedFuseWithOptions,
+		runOCIHook:  nri.RunOCIHook,
+		serveFuse:   fusefs.RunDetachedFuse,
 	}
 }
 
@@ -161,27 +167,30 @@ func parseCLIFlags(args []string, errOut io.Writer) (cliConfig, error) {
 	fs.StringVar(&cfg.socketPath, "socket-path", defaultSocketPath, "Path to containerd or CRI-O NRI socket.")
 	fs.StringVar(&cfg.readyFile, "ready-file", defaultReadyFile, "Local readiness file written while connected to NRI.")
 	fs.StringVar(&cfg.pluginName, "plugin-name", defaultPluginName, "NRI plugin name.")
-	fs.StringVar(&cfg.pluginIdx, "plugin-idx", defaultPluginIdx, "NRI plugin index (two digits, before 10-overlay-nri).")
+	fs.StringVar(&cfg.pluginIdx, "plugin-idx", defaultPluginIdx, "NRI plugin index (two digits; keep it before mount-rewriting plugins).")
 	fs.StringVar(&cfg.optDir, "opt-dir", nri.DefaultHostOptDir, "Host directory where static resview-nri binary is installed.")
-	fs.StringVar(&cfg.runtimeRoot, "runtime-root", nri.DefaultRuntimeRoot, "Host runtime directory for FUSE mount, static sysfs views, and state.")
-	fs.StringVar(&cfg.podKey, "pod-key", "", "Per-Pod key (--oci-hook mode).")
+	fs.StringVar(&cfg.runtimeRoot, "runtime-root", nri.DefaultRuntimeRoot, "Host runtime directory for the FUSE mount, state.slab, and handoff.sock.")
 	fs.StringVar(&cfg.containerKey, "container-key", "", "Per-container key (--oci-hook mode).")
+	fs.StringVar(&cfg.modules, "modules", "", "Enabled module mask as 0x-prefixed hex (--oci-hook mode).")
+	fs.StringVar(&cfg.podKey, "pod-key", "", "Deprecated: per-Pod key passed by hooks injected by v0.2 (--oci-hook mode).")
 
 	fs.IntVar(&cfg.fuseWorkers, "fuse-workers", 4, "Number of concurrent FUSE worker goroutines (clamped 1..32).")
-	fs.BoolVar(&cfg.disableLoadAvg, "disable-loadavg", false, "Disable /proc/loadavg EWMA sampling and virtualization.")
+	fs.BoolVar(&cfg.disableLoadAvg, "disable-loadavg", false, "Shorthand for adding loadavg to --disabled-modules (also stops EWMA sampling).")
 
 	fs.BoolVar(&cfg.defaultEnabled, "default-enabled", false, "Enable virtualization by default for Pods matching policy filters.")
 	fs.StringVar(&cfg.includeNamespaces, "include-namespaces", "", "Comma-separated namespace allowlist for policy matching.")
-	fs.StringVar(&cfg.excludeNamespaces, "exclude-namespaces", "", "Comma-separated namespace denylist for policy matching.")
+	fs.StringVar(&cfg.excludeNamespaces, "exclude-namespaces", defaultExcludeNamespaces, "Comma-separated namespace denylist for policy matching (empty excludes nothing).")
 	fs.StringVar(&cfg.podLabelSelector, "pod-label-selector", "", "Comma-separated key=value Pod label selector filter.")
-	fs.StringVar(&cfg.defaultScope, "default-scope", string(fusefs.ViewScopePod), "Default FUSE view scope (pod or container).")
+	fs.StringVar(&cfg.defaultScope, "default-scope", string(fusefs.ViewScopeContainer), "Default view scope (container or pod).")
 	fs.StringVar(&cfg.cpuRounding, "cpu-rounding", string(fusefs.CPURoundingCeil), "Default fractional CPU quota rounding (ceil, round, or floor).")
 	fs.BoolVar(&cfg.cpuFallbackRequests, "cpu-fallback-requests", false, "Fall back to CPU requests when CPU limit is unset.")
 	fs.StringVar(&cfg.topologyMode, "topology-mode", "virtual", "Default sysfs CPU/NUMA topology mode (virtual or host).")
-	fs.StringVar(&cfg.disabledModules, "disabled-modules", "", "Comma-separated list of virtualization modules to disable globally.")
+	fs.StringVar(&cfg.disabledModules, "disabled-modules", "", "Comma-separated virtualization modules disabled by default ("+strings.Join(fusefs.ModuleNames(), ",")+").")
 
-	fs.StringVar(&cfg.priorityMounts, "priority-mounts", "", "Comma-separated mount destinations prioritized as vda, vdb, ...")
+	fs.StringVar(&cfg.priorityMounts, "priority-mounts", "", "Comma-separated mount destinations named first (<prefix>a, <prefix>b, ...).")
+	fs.StringVar(&cfg.allowHostRootMounts, "allow-host-root-mounts", "", "Comma-separated mount destinations allowed to expose the host root disk.")
 	fs.StringVar(&cfg.ignoreMounts, "ignore-mounts", "", "Comma-separated mount destinations excluded from block device discovery.")
+	fs.StringVar(&cfg.diskNamePrefix, "disk-name-prefix", "vd", "Virtual block device name prefix.")
 
 	fs.StringVar(&cfg.logLevel, "log-level", "info", "Log verbosity level (debug, info, warn, error).")
 	fs.StringVar(&cfg.logFormat, "log-format", "text", "Log output format (text or json).")
@@ -190,11 +199,18 @@ func parseCLIFlags(args []string, errOut io.Writer) (cliConfig, error) {
 	if err := fs.Parse(args); err != nil {
 		return cfg, err
 	}
-	fs.Visit(func(f *flag.Flag) {
-		if f.Name == "priority-mounts" {
-			cfg.priorityMountsSet = true
+	if !fusefs.IsSafeDiskPrefix(cfg.diskNamePrefix) {
+		err := fmt.Errorf("invalid --disk-name-prefix %q", cfg.diskNamePrefix)
+		_, _ = fmt.Fprintln(errOut, err)
+		return cfg, err
+	}
+	for _, m := range splitCSV(cfg.disabledModules) {
+		if _, ok := fusefs.ModuleByName(m); !ok {
+			err := fmt.Errorf("unknown module %q in --disabled-modules", m)
+			_, _ = fmt.Fprintln(errOut, err)
+			return cfg, err
 		}
-	})
+	}
 	return cfg, nil
 }
 
@@ -228,16 +244,30 @@ func runWithIO(args []string, stdin io.Reader, stdout, stderr io.Writer, deps ru
 		return 0
 	}
 	if cfg.ociHook {
-		if err := deps.runOCIHook(stdin, cfg.runtimeRoot, cfg.podKey, cfg.containerKey); err != nil {
+		hookArgs := nri.HookArgs{
+			RuntimeRoot:  cfg.runtimeRoot,
+			ContainerKey: cfg.containerKey,
+			LegacyPodKey: cfg.podKey,
+		}
+		if cfg.modules != "" {
+			mods, ok := fusefs.ParseModulesHex(cfg.modules)
+			if !ok {
+				_, _ = fmt.Fprintf(stderr, "resview-nri --oci-hook: invalid --modules %q\n", cfg.modules)
+				return 1
+			}
+			hookArgs.Modules, hookArgs.HasModules = mods, true
+		}
+		if err := deps.runOCIHook(stdin, hookArgs); err != nil {
 			_, _ = fmt.Fprintf(stderr, "resview-nri --oci-hook: %v\n", err)
 			return 1
 		}
 		return 0
 	}
 
+	disabled := disabledModules(cfg)
 	fuseOpts := fusefs.FuseOptions{
 		Workers:        cfg.fuseWorkers,
-		DisableLoadAvg: cfg.disableLoadAvg,
+		DisableLoadAvg: !fusefs.DisableModules(fusefs.ModAll, disabled).Has(fusefs.ModLoadAvg),
 		DefaultScope:   fusefs.ParseViewScope(cfg.defaultScope),
 	}
 	if cfg.serveFuse {
@@ -274,17 +304,24 @@ func buildConfigs(cfg cliConfig) (nri.PolicyConfig, nri.BlockConfig, error) {
 		CPURounding:         fusefs.ParseCPURounding(cfg.cpuRounding),
 		CPUFallbackRequests: cfg.cpuFallbackRequests,
 		TopologyMode:        topoMode,
-		DisabledModules:     splitCSV(cfg.disabledModules),
-		DisableLoadAvg:      cfg.disableLoadAvg,
+		DisabledModules:     disabledModules(cfg),
 	}
-	blockCfg := nri.DefaultBlockConfig()
-	if cfg.priorityMountsSet {
-		blockCfg.PriorityMounts = splitCSV(cfg.priorityMounts)
-	}
-	if cfg.ignoreMounts != "" {
-		blockCfg.IgnoreMounts = splitCSV(cfg.ignoreMounts)
+	blockCfg := nri.BlockConfig{
+		PriorityMounts:      splitCSV(cfg.priorityMounts),
+		AllowHostRootMounts: splitCSV(cfg.allowHostRootMounts),
+		IgnoreMounts:        splitCSV(cfg.ignoreMounts),
+		DiskNamePrefix:      cfg.diskNamePrefix,
 	}
 	return policy, blockCfg, nil
+}
+
+// disabledModules merges --disabled-modules with the --disable-loadavg shorthand.
+func disabledModules(cfg cliConfig) []string {
+	mods := splitCSV(cfg.disabledModules)
+	if cfg.disableLoadAvg && !slices.Contains(mods, "loadavg") {
+		mods = append(mods, "loadavg")
+	}
+	return mods
 }
 
 func newLogger(levelStr, formatStr string, w io.Writer) *slog.Logger {
@@ -430,10 +467,19 @@ func runDaemon(
 		return 1
 	}
 
+	// The slab must exist before the FUSE server maps it; the exclusive lock
+	// also keeps a lingering old daemon from writing concurrently.
+	slab, err := fusefs.OpenSlabWriter(filepath.Join(cfg.runtimeRoot, fusefs.SlabFileName), slabLockTimeout)
+	if err != nil {
+		logger.Error("failed to open state slab", "runtimeRoot", cfg.runtimeRoot, "err", err)
+		return 1
+	}
+	defer slab.Close()
+
 	var fuseMu sync.Mutex
 	fuseMu.Lock()
 	//nolint:staticcheck // non-Linux stub always returns an error
-	ensureErr := fusefs.EnsureFuseDaemonWithOptions(hostBin, cfg.runtimeRoot, version, fuseOpts, logf)
+	ensureErr := fusefs.EnsureFuseDaemon(hostBin, cfg.runtimeRoot, version, fuseOpts, logf)
 	fuseMu.Unlock()
 	if ensureErr != nil {
 		logger.Error("failed to start detached FUSE server", "err", ensureErr)
@@ -444,15 +490,12 @@ func runDaemon(
 	defer stop()
 	defer func() { _ = os.Remove(cfg.readyFile) }()
 
-	hostSysCPU := detectHostSysPath("/proc/1/root/sys/devices/system/cpu", "/sys/devices/system/cpu")
-	hostSysNode := detectHostSysPath("/proc/1/root/sys/devices/system/node", "/sys/devices/system/node")
 	metrics := &nri.PluginMetrics{}
 
 	p := &nri.Plugin{
 		RuntimeRoot: cfg.runtimeRoot,
 		HookPath:    hostBin,
-		HostSysCPU:  hostSysCPU,
-		HostSysNode: hostSysNode,
+		Slab:        slab,
 		Policy:      policy,
 		BlockCfg:    blockCfg,
 		Metrics:     metrics,
@@ -585,7 +628,7 @@ func runFuseWatchdog(
 				"alive", alive, "runningVersion", ver, "expectedVersion", version, "statErr", statErr)
 			fuseMu.Lock()
 			//nolint:staticcheck // non-Linux stub always returns an error
-			err := fusefs.EnsureFuseDaemonWithOptions(hostBin, runtimeRoot, version, fuseOpts, logf)
+			err := fusefs.EnsureFuseDaemon(hostBin, runtimeRoot, version, fuseOpts, logf)
 			fuseMu.Unlock()
 			if err != nil {
 				logger.Error("FUSE watchdog heal failed", "err", err)
@@ -670,7 +713,14 @@ func renderPrometheusMetrics(metrics *nri.PluginMetrics, st *fusefs.ServerStatus
 	writeMetric("resview_nri_fuse_eacces_errors_total", "counter", "Total FUSE EACCES fail-closed replies.", fmt.Sprintf("%d", st.EACCESErrors))
 	writeMetric("resview_nri_fuse_emfile_errors_total", "counter", "Total FUSE EMFILE handle limit rejections.", fmt.Sprintf("%d", st.EMFILEErrors))
 	writeMetric("resview_nri_fuse_tracked_loadavg_cgroups", "gauge", "Currently tracked loadavg cgroups.", fmt.Sprintf("%d", st.TrackedLoadAvgCgroups))
-	writeMetric("resview_nri_fuse_registered_states", "gauge", "Registered Pod state JSON files.", fmt.Sprintf("%d", st.RegisteredStates))
+	writeMetric("resview_nri_fuse_registered_containers", "gauge", "Containers registered in state.slab.", fmt.Sprintf("%d", st.RegisteredContainers))
+	writeMetric("resview_nri_fuse_slab_capacity", "gauge", "Allocated state.slab slots.", fmt.Sprintf("%d", st.SlabCapacity))
+	writeMetric("resview_nri_fuse_render_cache_hits_total", "counter", "FUSE reads served from the 50ms render cache.", fmt.Sprintf("%d", st.RenderCacheHits))
+	capsVal := "0"
+	if st.CapabilitiesDropped {
+		capsVal = "1"
+	}
+	writeMetric("resview_nri_fuse_capabilities_dropped", "gauge", "Whether the FUSE server dropped all capabilities except CAP_DAC_READ_SEARCH.", capsVal)
 
 	if len(st.NodeRequests) > 0 {
 		nodes := make([]string, 0, len(st.NodeRequests))
@@ -688,13 +738,6 @@ func renderPrometheusMetrics(metrics *nri.PluginMetrics, st *fusefs.ServerStatus
 	return b.String()
 }
 
-func detectHostSysPath(preferred, fallback string) string {
-	if _, err := os.Stat(preferred); err == nil {
-		return preferred
-	}
-	return fallback
-}
-
 func sleepOrDone(ctx context.Context, d time.Duration) bool {
 	t := time.NewTimer(d)
 	defer t.Stop()
@@ -706,9 +749,16 @@ func sleepOrDone(ctx context.Context, d time.Duration) bool {
 	}
 }
 
+// installSelf atomically installs the running binary at dst. The target
+// directory and its parents must not be group/world writable or owned by a
+// non-root user other than us, so an unprivileged host user cannot swap the
+// binary that runc executes as the OCI hook.
 func installSelf(dst string) error {
 	dstDir := filepath.Dir(dst)
 	if err := os.MkdirAll(dstDir, 0o755); err != nil {
+		return err
+	}
+	if err := checkTrustedDir(dstDir); err != nil {
 		return err
 	}
 	src, err := os.Executable()
@@ -719,7 +769,7 @@ func installSelf(dst string) error {
 		return nil
 	}
 	if srcFI, err1 := os.Stat(src); err1 == nil {
-		if dstFI, err2 := os.Stat(dst); err2 == nil && os.SameFile(srcFI, dstFI) {
+		if dstFI, err2 := os.Lstat(dst); err2 == nil && dstFI.Mode().IsRegular() && os.SameFile(srcFI, dstFI) {
 			return nil
 		}
 	}
@@ -729,11 +779,18 @@ func installSelf(dst string) error {
 	}
 	defer func() { _ = in.Close() }()
 
-	out, err := os.CreateTemp(dstDir, filepath.Base(dst)+".tmp-*")
-	if err != nil {
-		return err
+	var out *os.File
+	var tmpName string
+	for i := 0; ; i++ {
+		tmpName = filepath.Join(dstDir, fmt.Sprintf(".%s.tmp-%d-%d", filepath.Base(dst), os.Getpid(), i))
+		out, err = os.OpenFile(tmpName, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0o700)
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, os.ErrExist) || i >= 16 {
+			return err
+		}
 	}
-	tmpName := out.Name()
 	cleanup := func() {
 		_ = out.Close()
 		_ = os.Remove(tmpName)
@@ -755,4 +812,34 @@ func installSelf(dst string) error {
 		return err
 	}
 	return os.Rename(tmpName, dst)
+}
+
+// checkTrustedDir verifies dir and all its ancestors are real directories
+// owned by root (or the current user) without group/other write permission.
+func checkTrustedDir(dir string) error {
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return err
+	}
+	euid := os.Geteuid()
+	for p := abs; ; p = filepath.Dir(p) {
+		fi, err := os.Lstat(p)
+		if err != nil {
+			return err
+		}
+		if !fi.IsDir() {
+			return fmt.Errorf("install path component %s is not a directory", p)
+		}
+		if st, ok := fi.Sys().(*syscall.Stat_t); ok {
+			if int(st.Uid) != 0 && int(st.Uid) != euid {
+				return fmt.Errorf("install path component %s is owned by uid %d", p, st.Uid)
+			}
+		}
+		if fi.Mode().Perm()&0o022 != 0 && fi.Mode()&os.ModeSticky == 0 {
+			return fmt.Errorf("install path component %s is group/world writable (%v)", p, fi.Mode().Perm())
+		}
+		if p == filepath.Dir(p) {
+			return nil
+		}
+	}
 }

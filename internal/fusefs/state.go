@@ -17,30 +17,30 @@ limitations under the License.
 package fusefs
 
 import (
-	"encoding/json"
-	"fmt"
-	"os"
-	"path/filepath"
-	"slices"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
+	"strconv"
 	"strings"
-	"sync"
-	"syscall"
 )
 
-const maxStateCacheEntries = 16384
+// MaxSlotDisks is the number of block devices stored per container record.
+const MaxSlotDisks = 48
 
-// BlockDevice maps a Pod-owned block storage mount to a clean virtual device
-// name exposed in /proc/diskstats, /proc/partitions, and /sys/block.
+// MaxSlotCPURanges is the number of cpuset ranges stored per container record.
+const MaxSlotCPURanges = 64
+
+// BlockDevice maps a container-owned block volume to a clean virtual device
+// exposed in /proc/diskstats, /proc/partitions, and /sys/block.
 type BlockDevice struct {
 	Name         string `json:"name"`
-	MountDest    string `json:"mountDest"`
 	Major        uint32 `json:"major"`
 	Minor        uint32 `json:"minor"`
 	Sectors      uint64 `json:"sectors"`
 	HwSectorSize uint32 `json:"hwSectorSize"`
-	// Exclusive is true for dedicated RWO block PVs (e.g. RBD, VAST block, loop)
-	// that are not shared host OS partitions, allowing latency/queue fields to
-	// be read from host /proc/diskstats alongside cgroup io.stat counters.
+	// Exclusive is true for dedicated block volumes (not shared host OS
+	// partitions), allowing latency/queue fields to be read from host
+	// /proc/diskstats alongside cgroup io.stat counters.
 	Exclusive bool `json:"exclusive"`
 }
 
@@ -73,47 +73,79 @@ const (
 	ViewScopeContainer ViewScope = "container"
 )
 
-// ParseViewScope parses a resource view scope string, defaulting to ViewScopePod.
+// ParseViewScope parses a resource view scope string, defaulting to ViewScopeContainer.
 func ParseViewScope(s string) ViewScope {
 	switch strings.ToLower(strings.TrimSpace(s)) {
-	case string(ViewScopeContainer):
-		return ViewScopeContainer
-	default:
+	case string(ViewScopePod):
 		return ViewScopePod
+	default:
+		return ViewScopeContainer
 	}
 }
 
-// ContainerState stores per-container resource-view metadata within a PodState.
-type ContainerState struct {
-	ContainerID      string        `json:"containerId"`
-	ContainerName    string        `json:"containerName,omitempty"`
-	ContainerKey     string        `json:"containerKey,omitempty"`
-	StartTimeNS      int64         `json:"startTimeNs"`
-	CPULimit         int           `json:"cpuLimit"`
-	CPUOverride      int           `json:"cpuOverride,omitempty"`
-	MemOverrideBytes int64         `json:"memOverrideBytes,omitempty"`
-	CPURounding      CPURounding   `json:"cpuRounding,omitempty"`
-	Scope            ViewScope     `json:"scope,omitempty"`
-	TopologyMode     string        `json:"topologyMode,omitempty"`
-	BlockDevices     []BlockDevice `json:"blockDevices,omitempty"`
+// TopologyMode selects how /sys/devices/system/{cpu,node} are synthesized.
+type TopologyMode string
+
+const (
+	// TopologyVirtual renders a single-socket, single-node, no-SMT topology.
+	TopologyVirtual TopologyMode = "virtual"
+	// TopologyHost remaps the real host socket/core/SMT/NUMA layout of the
+	// container's pinned cpuset onto virtual CPU IDs 0..N-1.
+	TopologyHost TopologyMode = "host"
+)
+
+// ParseTopologyMode parses a topology mode string, defaulting to TopologyVirtual.
+func ParseTopologyMode(s string) TopologyMode {
+	if strings.EqualFold(strings.TrimSpace(s), string(TopologyHost)) {
+		return TopologyHost
+	}
+	return TopologyVirtual
 }
 
-// PodState stores per-Pod resource-view metadata persisted under <runtimeRoot>/state/.
-type PodState struct {
-	PodUID       string                    `json:"podUid"`
-	PodKey       string                    `json:"podKey"`
-	ContainerID  string                    `json:"containerId,omitempty"`
-	StartTimeNS  int64                     `json:"startTimeNs"`
-	CPULimit     int                       `json:"cpuLimit"`
-	BlockDevices []BlockDevice             `json:"blockDevices,omitempty"`
-	Containers   map[string]ContainerState `json:"containers,omitempty"`
+// ContainerRecord is the per-container resource-view registration shared by
+// the NRI plugin (single writer) and the FUSE server (reader) via state.slab.
+type ContainerRecord struct {
+	ContainerID      string
+	PodUID           string
+	StartTimeNS      int64
+	CPULimit         int // effective virtual CPU count resolved by the NRI plugin
+	CPUOverride      int
+	MemOverrideBytes int64
+	CPURounding      CPURounding
+	Scope            ViewScope
+	TopologyMode     TopologyMode
+	Modules          Modules
+	// CPUSet holds the pinned host CPU IDs (sorted, unique) used by
+	// TopologyHost. Empty for virtual topology.
+	CPUSet       []int
+	BlockDevices []BlockDevice
+	DiskPrefix   string
+}
+
+// VirtualCPUs returns the virtual CPU count the container's views expose.
+func (r *ContainerRecord) VirtualCPUs() int {
+	switch {
+	case r.CPUOverride > 0:
+		return min(r.CPUOverride, MaxVirtualCPUs)
+	case r.TopologyMode == TopologyHost && len(r.CPUSet) > 0:
+		return min(len(r.CPUSet), MaxVirtualCPUs)
+	case r.CPULimit > 0:
+		return min(r.CPULimit, MaxVirtualCPUs)
+	default:
+		return 0
+	}
+}
+
+// HostTopology reports whether the record renders the real host topology.
+func (r *ContainerRecord) HostTopology() bool {
+	return r.TopologyMode == TopologyHost && r.CPUOverride <= 0 && len(r.CPUSet) > 0
 }
 
 // FuseOptions configures runtime options for the detached FUSE daemon.
 type FuseOptions struct {
 	Workers        int       // default 4, clamped 1..32
-	DisableLoadAvg bool
-	DefaultScope   ViewScope // default ViewScopePod
+	DisableLoadAvg bool      // stops the background loadavg sampler
+	DefaultScope   ViewScope // scope for callers without a registered record
 }
 
 // ServerStatus reports live status and counters from a running FUSE server.
@@ -127,14 +159,17 @@ type ServerStatus struct {
 	TotalErrors           uint64            `json:"totalErrors"`
 	EACCESErrors          uint64            `json:"eaccesErrors"`
 	EMFILEErrors          uint64            `json:"emfileErrors"`
+	RenderCacheHits       uint64            `json:"renderCacheHits"`
 	TrackedLoadAvgCgroups int               `json:"trackedLoadAvgCgroups"`
-	RegisteredStates      int               `json:"registeredStates"`
+	RegisteredContainers  int               `json:"registeredContainers"`
+	SlabCapacity          int               `json:"slabCapacity"`
 	LoadAvgEnabled        bool              `json:"loadAvgEnabled"`
+	CapabilitiesDropped   bool              `json:"capabilitiesDropped"`
 	NodeRequests          map[string]uint64 `json:"nodeRequests"`
 }
 
-func isValidSafeIdentifier(s string) bool {
-	if s == "" || len(s) > 128 || s == "." || s == ".." {
+func isValidSafeIdentifier(s string, maxLen int) bool {
+	if s == "" || len(s) > maxLen || s == "." || s == ".." {
 		return false
 	}
 	if strings.Contains(s, "..") {
@@ -151,15 +186,15 @@ func isValidSafeIdentifier(s string) bool {
 }
 
 // IsValidPodUID reports whether podUID is a safe single-segment identifier
-// without path traversal characters.
+// (1..64 chars in [a-zA-Z0-9._-], no "..").
 func IsValidPodUID(podUID string) bool {
-	return isValidSafeIdentifier(podUID)
+	return isValidSafeIdentifier(podUID, 64)
 }
 
 // IsValidContainerID reports whether id is a safe single-segment container ID
 // (1..128 chars in [a-zA-Z0-9._-], no "..", not ".").
 func IsValidContainerID(id string) bool {
-	return isValidSafeIdentifier(id)
+	return isValidSafeIdentifier(id, 128)
 }
 
 // IsSafeDevName reports whether name is a safe single-segment block device name
@@ -178,216 +213,78 @@ func IsSafeDevName(name string) bool {
 	return true
 }
 
-// SavePodState atomically writes state to <stateDir>/<podUID>.json.
-func SavePodState(stateDir string, st PodState) error {
-	if !IsValidPodUID(st.PodUID) {
-		return fmt.Errorf("invalid pod UID %q", st.PodUID)
-	}
-	if err := os.MkdirAll(stateDir, 0o700); err != nil {
-		return fmt.Errorf("mkdir state dir %s: %w", stateDir, err)
-	}
-	raw, err := json.Marshal(st)
-	if err != nil {
-		return fmt.Errorf("marshal pod state: %w", err)
-	}
-	dst := filepath.Join(stateDir, st.PodUID+".json")
-	tmpFile, err := os.CreateTemp(stateDir, st.PodUID+".tmp-*")
-	if err != nil {
-		return fmt.Errorf("create temp pod state in %s: %w", stateDir, err)
-	}
-	tmpName := tmpFile.Name()
-	cleanup := func() {
-		_ = tmpFile.Close()
-		_ = os.Remove(tmpName)
-	}
-	if _, err := tmpFile.Write(raw); err != nil {
-		cleanup()
-		return fmt.Errorf("write pod state %s: %w", tmpName, err)
-	}
-	if err := tmpFile.Chmod(0o600); err != nil {
-		cleanup()
-		return fmt.Errorf("chmod pod state %s: %w", tmpName, err)
-	}
-	if err := tmpFile.Close(); err != nil {
-		_ = os.Remove(tmpName)
-		return fmt.Errorf("close pod state %s: %w", tmpName, err)
-	}
-	if err := os.Rename(tmpName, dst); err != nil {
-		_ = os.Remove(tmpName)
-		return fmt.Errorf("commit pod state %s: %w", dst, err)
-	}
-	return nil
+// IsSafeDiskPrefix reports whether prefix can be used to name virtual disks.
+func IsSafeDiskPrefix(prefix string) bool {
+	return len(prefix) >= 1 && len(prefix) <= 15 && IsSafeDevName(prefix+"a")
 }
 
-// DeletePodState removes the persisted state file for podUID.
-func DeletePodState(stateDir, podUID string) {
-	if !IsValidPodUID(podUID) {
-		return
+// VirtualDiskName returns the idx-th virtual disk name: <prefix>a..<prefix>z,
+// then <prefix>26, <prefix>27, ...
+func VirtualDiskName(prefix string, idx int) string {
+	if idx < 26 {
+		return prefix + string(rune('a'+idx))
 	}
-	_ = os.Remove(filepath.Join(stateDir, podUID+".json"))
+	return prefix + strconv.Itoa(idx)
 }
 
-// StateStore lazily loads and caches PodState JSON files keyed by Pod UID,
-// reloading automatically when a file's mtime, size, or device/inode changes.
-type StateStore struct {
-	dir   string
-	mu    sync.RWMutex
-	cache map[string]cachedPodState
+// ParseVirtualDiskName inverts VirtualDiskName, returning the disk index.
+func ParseVirtualDiskName(prefix, name string) (int, bool) {
+	rest, ok := strings.CutPrefix(name, prefix)
+	if !ok || rest == "" {
+		return 0, false
+	}
+	if len(rest) == 1 && rest[0] >= 'a' && rest[0] <= 'z' {
+		return int(rest[0] - 'a'), true
+	}
+	if rest[0] < '1' || rest[0] > '9' || len(rest) > 6 {
+		return 0, false
+	}
+	n, err := strconv.Atoi(rest)
+	if err != nil || n < 26 {
+		return 0, false
+	}
+	return n, true
 }
 
-type cachedPodState struct {
-	mtimeNS int64
-	size    int64
-	dev     uint64
-	ino     uint64
-	state   PodState
+// ContainerKey returns the stable "c-<16 hex>" key for a container ID.
+func ContainerKey(containerID string) string {
+	return "c-" + hex.EncodeToString(containerKeyBytes(containerID))
 }
 
-func fileMeta(fi os.FileInfo) (mtimeNS, size int64, dev, ino uint64) {
-	mtimeNS = fi.ModTime().UnixNano()
-	size = fi.Size()
-	if st, ok := fi.Sys().(*syscall.Stat_t); ok && st != nil {
-		dev = uint64(st.Dev)
-		ino = uint64(st.Ino)
-	}
-	return mtimeNS, size, dev, ino
+func containerKeyBytes(containerID string) []byte {
+	sum := sha256.Sum256([]byte(containerID))
+	return sum[:8]
 }
 
-func cloneContainerState(cs ContainerState) ContainerState {
-	cs.BlockDevices = slices.Clone(cs.BlockDevices)
-	return cs
+// containerKeyWord returns the 64-bit slab key for a container ID (never 0).
+func containerKeyWord(containerID string) uint64 {
+	k := binary.BigEndian.Uint64(containerKeyBytes(containerID))
+	if k == 0 {
+		k = 1
+	}
+	return k
 }
 
-func clonePodState(st PodState) PodState {
-	st.BlockDevices = slices.Clone(st.BlockDevices)
-	if st.Containers != nil {
-		cloned := make(map[string]ContainerState, len(st.Containers))
-		for k, v := range st.Containers {
-			cloned[k] = cloneContainerState(v)
-		}
-		st.Containers = cloned
+// ParseContainerKey parses a "c-<16 hex>" key into its 64-bit slab key.
+func ParseContainerKey(key string) (uint64, bool) {
+	raw, ok := strings.CutPrefix(key, "c-")
+	if !ok || len(raw) != 16 {
+		return 0, false
 	}
-	return st
-}
-
-// NewStateStore returns a StateStore backed by stateDir.
-func NewStateStore(stateDir string) *StateStore {
-	return &StateStore{
-		dir:   stateDir,
-		cache: make(map[string]cachedPodState),
-	}
-}
-
-func (s *StateStore) lookupCached(podUID string) (PodState, bool) {
-	if s == nil || !IsValidPodUID(podUID) {
-		return PodState{}, false
-	}
-	path := filepath.Join(s.dir, podUID+".json")
-	fi, err := os.Lstat(path)
-	if err != nil || !fi.Mode().IsRegular() {
-		s.mu.Lock()
-		delete(s.cache, podUID)
-		s.mu.Unlock()
-		return PodState{}, false
-	}
-	mtimeNS, size, dev, ino := fileMeta(fi)
-
-	s.mu.RLock()
-	if entry, ok := s.cache[podUID]; ok &&
-		entry.mtimeNS == mtimeNS &&
-		entry.size == size &&
-		entry.dev == dev &&
-		entry.ino == ino {
-		st := entry.state
-		s.mu.RUnlock()
-		return st, true
-	}
-	s.mu.RUnlock()
-
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return PodState{}, false
-	}
-	var st PodState
-	if err := json.Unmarshal(raw, &st); err != nil {
-		return PodState{}, false
-	}
-	if st.PodUID != podUID {
-		return PodState{}, false
-	}
-	s.mu.Lock()
-	if len(s.cache) >= maxStateCacheEntries {
-		s.pruneMissingLocked()
-	}
-	if len(s.cache) >= maxStateCacheEntries {
-		clear(s.cache)
-	}
-	s.cache[podUID] = cachedPodState{
-		mtimeNS: mtimeNS,
-		size:    size,
-		dev:     dev,
-		ino:     ino,
-		state:   st,
-	}
-	s.mu.Unlock()
-	return st, true
-}
-
-// Lookup returns a cloned copy of the latest PodState for podUID, reloading
-// from disk if updated.
-func (s *StateStore) Lookup(podUID string) (PodState, bool) {
-	st, ok := s.lookupCached(podUID)
-	if !ok {
-		return PodState{}, false
-	}
-	return clonePodState(st), true
-}
-
-func (s *StateStore) pruneMissingLocked() {
-	for uid := range s.cache {
-		if _, err := os.Lstat(filepath.Join(s.dir, uid+".json")); err != nil {
-			delete(s.cache, uid)
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return 0, false
 		}
 	}
-}
-
-// LookupContainer returns a cloned ContainerState for (podUID, containerID),
-// falling back to synthesizing a ContainerState from PodState top-level fields
-// when the pod uses legacy state or a DinD sibling container.
-func (s *StateStore) LookupContainer(podUID, containerID string) (ContainerState, bool) {
-	st, ok := s.lookupCached(podUID)
-	if !ok {
-		return ContainerState{}, false
-	}
-	if containerID != "" {
-		if cs, exists := st.Containers[containerID]; exists {
-			return cloneContainerState(cs), true
-		}
-	}
-	return ContainerState{
-		ContainerID:  st.ContainerID,
-		StartTimeNS:  st.StartTimeNS,
-		CPULimit:     st.CPULimit,
-		BlockDevices: slices.Clone(st.BlockDevices),
-	}, true
-}
-
-// Count returns the number of persisted pod state JSON files in the store directory.
-func (s *StateStore) Count() int {
-	if s == nil || s.dir == "" {
-		return 0
-	}
-	entries, err := os.ReadDir(s.dir)
+	v, err := strconv.ParseUint(raw, 16, 64)
 	if err != nil {
-		return 0
+		return 0, false
 	}
-	n := 0
-	for _, e := range entries {
-		if e.Type().IsRegular() && strings.HasSuffix(e.Name(), ".json") {
-			n++
-		}
+	if v == 0 {
+		v = 1
 	}
-	return n
+	return v, true
 }
 
 func nextCgroupSegment(cgroupPath string, pos int) (seg string, nextPos int, ok bool) {

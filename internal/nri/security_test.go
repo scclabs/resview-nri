@@ -28,53 +28,40 @@ import (
 	"github.com/scclabs/resview-nri/internal/fusefs"
 )
 
-func TestSecurityPluginRejectsUnsafeUIDAndDevName(t *testing.T) {
-	root := t.TempDir()
-	p := &Plugin{RuntimeRoot: root, HostSysCPU: filepath.Join(root, "none")}
-
-	// Malicious Pod UID attempting state file path traversal must fail cleanly.
+func TestSecurityPluginRejectsUnsafeIdentifiers(t *testing.T) {
+	p, r := newTestPlugin(t)
+	ctx := context.Background()
 	badPod := &api.PodSandbox{
-		Id:        "sb-bad",
-		Uid:       "../../outside",
-		Name:      "devbox",
-		Namespace: "default",
-		Annotations: map[string]string{
-			AnnotationEnablePrefix + "devbox": "true",
-		},
+		Id: "sb-bad", Uid: "../../outside", Name: "web", Namespace: "default",
+		Annotations: map[string]string{AnnotationEnablePrefix + "web": "true"},
 	}
-	ctr := &api.Container{Id: "c1", Name: "devbox"}
-	if _, _, err := p.CreateContainer(context.Background(), badPod, ctr); err == nil {
-		t.Fatalf("expected CreateContainer to reject unsafe Pod UID")
+	if _, _, err := p.CreateContainer(ctx, badPod, &api.Container{Id: "c1", Name: "web"}); err == nil {
+		t.Fatal("expected CreateContainer to reject an unsafe Pod UID")
 	}
-	if _, err := os.Stat(filepath.Join(root, "outside.json")); !os.IsNotExist(err) {
-		t.Fatalf("path traversal created file outside stateDir")
+	goodPod := enabledPod(testPodUID, nil)
+	if _, _, err := p.CreateContainer(ctx, goodPod, &api.Container{Id: "../escape", Name: "web"}); err == nil {
+		t.Fatal("expected CreateContainer to reject an unsafe container ID")
 	}
-
-	// Unsafe device name in WriteSysBlock must be rejected.
-	err := WriteSysBlock(filepath.Join(root, "sys-block"), []fusefs.BlockDevice{
-		{Name: "../../escape", Major: 252, Minor: 0},
-	})
-	if err == nil {
-		t.Fatalf("expected WriteSysBlock to reject traversal device name")
+	if r.Count() != 0 || p.Metrics.Errors.Load() != 2 {
+		t.Fatalf("count=%d errors=%d", r.Count(), p.Metrics.Errors.Load())
+	}
+	entries, _ := os.ReadDir(p.RuntimeRoot)
+	for _, e := range entries {
+		if e.Name() != fusefs.SlabFileName {
+			t.Fatalf("unexpected runtime root entry %q", e.Name())
+		}
+	}
+	if _, err := os.Stat(filepath.Join(filepath.Dir(p.RuntimeRoot), "outside")); !os.IsNotExist(err) {
+		t.Fatal("path traversal created a file outside the runtime root")
 	}
 }
 
 func TestSecurityPluginConcurrentPodLifecycle(t *testing.T) {
-	root := t.TempDir()
-	p := &Plugin{RuntimeRoot: root, HostSysCPU: filepath.Join(root, "none")}
-	pod := &api.PodSandbox{
-		Id:        "sb-race",
-		Uid:       "12345678-1234-1234-1234-123456789abc",
-		Name:      "devbox",
-		Namespace: "default",
-		Annotations: map[string]string{
-			AnnotationEnablePrefix + "c0": "true",
-			AnnotationEnablePrefix + "c1": "true",
-		},
-	}
+	p, r := newTestPlugin(t)
+	pod := enabledPod(testPodUID, nil)
 
 	var wg sync.WaitGroup
-	for i := 0; i < 4; i++ {
+	for i := 0; i < 8; i++ {
 		wg.Add(1)
 		go func(idx int) {
 			defer wg.Done()
@@ -82,15 +69,7 @@ func TestSecurityPluginConcurrentPodLifecycle(t *testing.T) {
 			if idx%2 == 1 {
 				name = "c1"
 			}
-			ctr := &api.Container{
-				Id:   name,
-				Name: name,
-				Linux: &api.LinuxContainer{
-					Resources: &api.LinuxResources{
-						Cpu: &api.LinuxCPU{Quota: api.Int64(400000), Period: api.UInt64(100000)},
-					},
-				},
-			}
+			ctr := cpuCtr(name, name, 400000, "")
 			_, _, _ = p.CreateContainer(context.Background(), pod, ctr)
 			_, _ = p.UpdateContainer(context.Background(), pod, ctr, &api.LinuxResources{
 				Cpu: &api.LinuxCPU{Quota: api.Int64(200000), Period: api.UInt64(100000)},
@@ -98,37 +77,15 @@ func TestSecurityPluginConcurrentPodLifecycle(t *testing.T) {
 		}(i)
 	}
 	wg.Wait()
+	for _, id := range []string{"c0", "c1"} {
+		if sr, ok := r.LookupContainer(id); !ok || sr.Rec.CPULimit != 2 {
+			t.Fatalf("%s: %+v %v", id, sr, ok)
+		}
+	}
 	if err := p.RemovePodSandbox(context.Background(), pod); err != nil {
 		t.Fatalf("RemovePodSandbox: %v", err)
 	}
-}
-
-func TestWriteSysCPUWordBoundaryResize(t *testing.T) {
-	dir := t.TempDir()
-	hostSysCPU := filepath.Join(dir, "host-cpu")
-	cache0 := filepath.Join(hostSysCPU, "cpu0", "cache", "index0")
-	if err := os.MkdirAll(cache0, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(cache0, "level"), []byte("1\n"), 0o444); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(cache0, "shared_cpu_map"), []byte("1\n"), 0o444); err != nil {
-		t.Fatal(err)
-	}
-
-	sysCPU := filepath.Join(dir, "sys-cpu")
-	if err := WriteSysCPU(sysCPU, hostSysCPU, 4); err != nil {
-		t.Fatalf("WriteSysCPU(4): %v", err)
-	}
-	if err := WriteSysCPU(sysCPU, hostSysCPU, 33); err != nil {
-		t.Fatalf("WriteSysCPU(33): %v", err)
-	}
-	got, err := os.ReadFile(filepath.Join(sysCPU, "cpu0", "cache", "index0", "shared_cpu_map"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(got) != "00000000,00000001\n" {
-		t.Fatalf("cpu0 L1 shared_cpu_map after resize to 33 CPUs = %q, want %q", string(got), "00000000,00000001\n")
+	if r.Count() != 0 {
+		t.Fatalf("records left: %d", r.Count())
 	}
 }

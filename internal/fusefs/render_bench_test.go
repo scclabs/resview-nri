@@ -18,8 +18,10 @@ package fusefs
 
 import (
 	"fmt"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func benchHostMeminfo() []byte {
@@ -190,16 +192,9 @@ func benchHostDiskstatsRaw() []byte {
 	return []byte(b.String())
 }
 
-func BenchmarkRenderMeminfo(b *testing.B) {
-	host := benchHostMeminfo()
-	statRaw := benchMemoryStatRaw()
-	gi := int64(1024 * 1024 * 1024)
-	b.ReportAllocs()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		cgStat := ParseKeyValueInt64(statRaw)
-		_ = RenderMeminfo(host, 16*gi, 12*gi, cgStat, 0, 0)
-	}
+var benchDevs = []BlockDevice{
+	{Name: "vda", Major: 252, Minor: 96, Sectors: 104857600, HwSectorSize: 512, Exclusive: true},
+	{Name: "vdb", Major: 252, Minor: 112, Sectors: 104857600, HwSectorSize: 512, Exclusive: true},
 }
 
 func BenchmarkRenderCPUInfo64To4(b *testing.B) {
@@ -211,34 +206,10 @@ func BenchmarkRenderCPUInfo64To4(b *testing.B) {
 	}
 }
 
-func BenchmarkRenderStat8(b *testing.B) {
-	cpuRaw := benchCPUStatRaw()
-	b.ReportAllocs()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		cpuStat := ParseKeyValueInt64(cpuRaw)
-		_ = RenderStat(8, cpuStat, 3600.5, 1700000000)
-	}
-}
-
 func BenchmarkRenderUptime(b *testing.B) {
 	b.ReportAllocs()
 	for i := 0; i < b.N; i++ {
 		_ = RenderUptime(3600.5, 8, 1234567890)
-	}
-}
-
-func BenchmarkRenderDiskstats(b *testing.B) {
-	devs := []BlockDevice{
-		{Name: "vda", MountDest: "/mnt/.devbox-rootdisk", Major: 252, Minor: 96, Sectors: 104857600, HwSectorSize: 512, Exclusive: true},
-		{Name: "vdb", MountDest: "/mnt/.devbox-docker", Major: 252, Minor: 112, Sectors: 104857600, HwSectorSize: 512, Exclusive: true},
-	}
-	ioRaw := benchIOStatRaw()
-	dsRaw := benchHostDiskstatsRaw()
-	b.ReportAllocs()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		_ = RenderDiskstats(devs, ParseIOStat(ioRaw), ParseHostDiskstats(dsRaw))
 	}
 }
 
@@ -248,63 +219,6 @@ func BenchmarkExtractPodUIDFromCgroup(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		_ = ExtractPodUIDFromCgroup(cg)
 	}
-}
-
-func benchmarkProcReadsScale(b *testing.B, numPods int) {
-	dir := b.TempDir()
-	devs := []BlockDevice{
-		{Name: "vda", MountDest: "/mnt/.devbox-rootdisk", Major: 252, Minor: 96, Sectors: 104857600, HwSectorSize: 512, Exclusive: true},
-		{Name: "vdb", MountDest: "/mnt/.devbox-docker", Major: 252, Minor: 112, Sectors: 104857600, HwSectorSize: 512, Exclusive: true},
-	}
-	uids := make([]string, numPods)
-	for i := 0; i < numPods; i++ {
-		uid := fmt.Sprintf("12345678-1234-1234-1234-%012x", i)
-		uids[i] = uid
-		if err := SavePodState(dir, PodState{
-			PodUID:       uid,
-			PodKey:       fmt.Sprintf("p-%016x", i),
-			ContainerID:  fmt.Sprintf("ctr-%d", i),
-			StartTimeNS:  1700000000000000000,
-			CPULimit:     4,
-			BlockDevices: devs,
-		}); err != nil {
-			b.Fatalf("SavePodState: %v", err)
-		}
-	}
-	store := NewStateStore(dir)
-	// Warm StateStore once as steady-state FUSE daemon would be.
-	for _, uid := range uids {
-		store.Lookup(uid)
-	}
-
-	hostMem := benchHostMeminfo()
-	hostCPU := benchHostCPUInfo(64)
-	memRaw := benchMemoryStatRaw()
-	cpuRaw := benchCPUStatRaw()
-	ioRaw := benchIOStatRaw()
-	dsRaw := benchHostDiskstatsRaw()
-	gi := int64(1024 * 1024 * 1024)
-
-	b.ReportAllocs()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		uid := uids[i%numPods]
-		st, _ := store.Lookup(uid)
-		_ = RenderMeminfo(hostMem, 16*gi, 12*gi, ParseKeyValueInt64(memRaw), 0, 0)
-		_ = RenderCPUInfo(hostCPU, st.CPULimit)
-		cpuStat := ParseKeyValueInt64(cpuRaw)
-		_ = RenderStat(st.CPULimit, cpuStat, 3600.5, st.StartTimeNS/1e9)
-		_ = RenderUptime(3600.5, st.CPULimit, cpuStat["usage_usec"])
-		_ = RenderDiskstats(st.BlockDevices, ParseIOStat(ioRaw), ParseHostDiskstats(dsRaw))
-	}
-}
-
-func BenchmarkProcReadsScale_100(b *testing.B) {
-	benchmarkProcReadsScale(b, 100)
-}
-
-func BenchmarkProcReadsScale_10000(b *testing.B) {
-	benchmarkProcReadsScale(b, 10000)
 }
 
 func BenchmarkServerHotPathMeminfo(b *testing.B) {
@@ -325,52 +239,49 @@ func BenchmarkServerHotPathStat8(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		c := ParseCPUStatCounters(cpuRaw)
-		_ = RenderStatCounters(8, c, 3600.5, 1700000000)
+		_ = RenderStatCountersWithProcs(8, c, 3600.5, 1700000000, ProcCounts{})
 	}
 }
 
 func BenchmarkServerHotPathDiskstats(b *testing.B) {
-	devs := []BlockDevice{
-		{Name: "vda", MountDest: "/mnt/.devbox-rootdisk", Major: 252, Minor: 96, Sectors: 104857600, HwSectorSize: 512, Exclusive: true},
-		{Name: "vdb", MountDest: "/mnt/.devbox-docker", Major: 252, Minor: 112, Sectors: 104857600, HwSectorSize: 512, Exclusive: true},
-	}
 	ioRaw := benchIOStatRaw()
 	dsRaw := benchHostDiskstatsRaw()
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		_ = RenderDiskstatsDirect(devs, ioRaw, dsRaw)
+		_ = RenderDiskstatsDirect(benchDevs, ioRaw, dsRaw)
 	}
 }
 
-func benchmarkServerHotPathScale(b *testing.B, numPods int) {
-	dir := b.TempDir()
-	devs := []BlockDevice{
-		{Name: "vda", MountDest: "/mnt/.devbox-rootdisk", Major: 252, Minor: 96, Sectors: 104857600, HwSectorSize: 512, Exclusive: true},
-		{Name: "vdb", MountDest: "/mnt/.devbox-docker", Major: 252, Minor: 112, Sectors: 104857600, HwSectorSize: 512, Exclusive: true},
+// benchmarkServerHotPathScale measures the full per-read hot path (slab
+// lookup + render) with numCtrs registered containers.
+func benchmarkServerHotPathScale(b *testing.B, numCtrs int) {
+	path := filepath.Join(b.TempDir(), SlabFileName)
+	w, err := OpenSlabWriter(path, time.Second)
+	if err != nil {
+		b.Fatal(err)
 	}
-	uids := make([]string, numPods)
-	for i := 0; i < numPods; i++ {
-		uid := fmt.Sprintf("12345678-1234-1234-1234-%012x", i)
-		uids[i] = uid
-		if err := SavePodState(dir, PodState{
-			PodUID:       uid,
-			PodKey:       fmt.Sprintf("p-%016x", i),
-			ContainerID:  fmt.Sprintf("ctr-%d", i),
+	defer w.Close()
+	ids := make([]string, numCtrs)
+	for i := range numCtrs {
+		ids[i] = fmt.Sprintf("ctr-%d", i)
+		if _, err := w.Upsert(&ContainerRecord{
+			ContainerID:  ids[i],
+			PodUID:       fmt.Sprintf("12345678-1234-1234-1234-%012x", i),
 			StartTimeNS:  1700000000000000000,
 			CPULimit:     4,
-			BlockDevices: devs,
+			BlockDevices: benchDevs,
 		}); err != nil {
-			b.Fatalf("SavePodState: %v", err)
+			b.Fatal(err)
 		}
 	}
-	store := NewStateStore(dir)
-	for _, uid := range uids {
-		store.Lookup(uid)
+	r := NewSlabReader(path)
+	defer r.Close()
+	for _, id := range ids {
+		r.LookupContainer(id)
 	}
 
 	tmpl := ParseMeminfoTemplate(benchHostMeminfo())
-	cachedCPU := RenderCPUInfo(benchHostCPUInfo(64), 4)
 	memRaw := benchMemoryStatRaw()
 	cpuRaw := benchCPUStatRaw()
 	ioRaw := benchIOStatRaw()
@@ -380,14 +291,15 @@ func benchmarkServerHotPathScale(b *testing.B, numPods int) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		uid := uids[i%numPods]
-		st, _ := store.Lookup(uid)
+		sr, ok := r.LookupContainer(ids[i%numCtrs])
+		if !ok {
+			b.Fatal("lookup miss")
+		}
 		_ = RenderMeminfoFromTemplate(tmpl, 16*gi, 12*gi, ParseMemStatCounters(memRaw), 0, 0)
-		_ = cachedCPU
 		cpuStat := ParseCPUStatCounters(cpuRaw)
-		_ = RenderStatCounters(st.CPULimit, cpuStat, 3600.5, st.StartTimeNS/1e9)
-		_ = RenderUptime(3600.5, st.CPULimit, cpuStat.UsageUsec)
-		_ = RenderDiskstatsDirect(st.BlockDevices, ioRaw, dsRaw)
+		_ = RenderStatCountersWithProcs(sr.Rec.CPULimit, cpuStat, 3600.5, sr.Rec.StartTimeNS/1e9, ProcCounts{})
+		_ = RenderUptime(3600.5, sr.Rec.CPULimit, cpuStat.UsageUsec)
+		_ = RenderDiskstatsDirect(sr.Rec.BlockDevices, ioRaw, dsRaw)
 	}
 }
 
@@ -397,4 +309,34 @@ func BenchmarkServerHotPathScale_100(b *testing.B) {
 
 func BenchmarkServerHotPathScale_10000(b *testing.B) {
 	benchmarkServerHotPathScale(b, 10000)
+}
+
+func BenchmarkSlabLookupContainer(b *testing.B) {
+	path := filepath.Join(b.TempDir(), SlabFileName)
+	w, err := OpenSlabWriter(path, time.Second)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer w.Close()
+	for i := range 5000 {
+		_, _ = w.Upsert(&ContainerRecord{ContainerID: fmt.Sprintf("ctr-%d", i), PodUID: "p", CPULimit: 2})
+	}
+	r := NewSlabReader(path)
+	defer r.Close()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, ok := r.LookupContainer("ctr-4242"); !ok {
+			b.Fatal("miss")
+		}
+	}
+}
+
+func BenchmarkAppendCPUMask256(b *testing.B) {
+	ids := seqInts(256)
+	buf := make([]byte, 0, 512)
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		buf = AppendCPUMask(buf[:0], ids, 256)
+	}
 }

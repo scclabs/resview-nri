@@ -35,7 +35,6 @@ func TestServerScopeOverridesAndVirtualNodes(t *testing.T) {
 	tmp := t.TempDir()
 	cgRoot := filepath.Join(tmp, "cgroup")
 	procRoot := filepath.Join(tmp, "proc")
-	stateDir := filepath.Join(tmp, "state")
 
 	podUID := "12345678-1234-1234-1234-123456789abc"
 	podRel := "/kubepods.slice/kubepods-pod12345678_1234_1234_1234_123456789abc.slice"
@@ -124,60 +123,43 @@ func TestServerScopeOverridesAndVirtualNodes(t *testing.T) {
 	makeProc(1004, ctrSiblingRel, "1004 (ioWait) D 1\n")
 	makeProc(2000, "/", "2000 (host) R 1\n")
 
-	if err := SavePodState(stateDir, PodState{
-		PodUID:      podUID,
-		PodKey:      "p-1111222233334444",
-		ContainerID: "ctrA",
-		StartTimeNS: time.Now().Add(-time.Minute).UnixNano(),
-		CPULimit:    4,
-		Containers: map[string]ContainerState{
-			"ctrA": {
-				ContainerID:      "ctrA",
-				StartTimeNS:      time.Now().Add(-30 * time.Second).UnixNano(),
-				CPULimit:         2,
-				CPUOverride:      6,
-				MemOverrideBytes: 6 * gi,
-				CPURounding:      CPURoundingFloor,
-				Scope:            ViewScopeContainer,
-			},
-			"ctrB": {
-				ContainerID: "ctrB",
-				StartTimeNS: time.Now().Add(-30 * time.Second).UnixNano(),
-				CPULimit:    2,
-				CPURounding: CPURoundingFloor,
-				Scope:       ViewScopeContainer,
-			},
-		},
-	}); err != nil {
-		t.Fatal(err)
-	}
-
 	lt := newLoadAvgTrackerWithSampler(func(cgDir string) (uint64, uint64, uint64, uint32, bool) {
 		return sampleCgroupProcessesWithProc(cgDir, procRoot)
 	}, time.Now)
 
-	srv := &Server{
-		StateDir:     stateDir,
-		CgroupRoot:   cgRoot,
-		Version:      "0.2.0-test",
-		store:        NewStateStore(stateDir),
-		workers:      4,
-		defaultScope: ViewScopePod,
-		loadTracker:  lt,
-		startedAt:    time.Now(),
-		procRoot:     procRoot,
-		cpuInfoByNum: make(map[int][]byte),
-	}
+	srv := newTestServer(t, tmp, cgRoot, procRoot, ViewScopePod,
+		ContainerRecord{
+			ContainerID:      "ctrA",
+			PodUID:           podUID,
+			StartTimeNS:      time.Now().Add(-30 * time.Second).UnixNano(),
+			CPULimit:         2,
+			CPUOverride:      6,
+			MemOverrideBytes: 6 * gi,
+			CPURounding:      CPURoundingFloor,
+			Scope:            ViewScopeContainer,
+		},
+		ContainerRecord{
+			ContainerID: "ctrB",
+			PodUID:      podUID,
+			StartTimeNS: time.Now().Add(-30 * time.Second).UnixNano(),
+			CPULimit:    2,
+			CPURounding: CPURoundingFloor,
+			Scope:       ViewScopeContainer,
+		},
+	)
+	srv.Version = "0.2.0-test"
+	srv.workers = 4
+	srv.loadTracker = lt
 
 	var scratch [8192]byte
 
 	// 1. Host process fails closed with EACCES and increments counters.
-	if _, errno := srv.renderNodeForPIDWithScratch(nodeMeminfo, 2000, &scratch); errno != -int32(unix.EACCES) {
+	if _, errno := srv.renderNodeForPIDScratch(nodeMeminfo, 2000, &scratch); errno != -int32(unix.EACCES) {
 		t.Fatalf("host pid meminfo errno = %d, want %d", errno, -int32(unix.EACCES))
 	}
 
 	// 2. Container A: container-scoped with MemOverrideBytes=6Gi & CPUOverride=6.
-	memA, errno := srv.renderNodeForPIDWithScratch(nodeMeminfo, 1001, &scratch)
+	memA, errno := srv.renderNodeForPIDScratch(nodeMeminfo, 1001, &scratch)
 	if errno != 0 {
 		t.Fatalf("ctrA meminfo errno = %d", errno)
 	}
@@ -191,53 +173,54 @@ func TestServerScopeOverridesAndVirtualNodes(t *testing.T) {
 		t.Fatalf("ctrA HugePages_Total = %d, want 0", got)
 	}
 
-	cpuA, errno := srv.renderNodeForPIDWithScratch(nodeCPUInfo, 1001, &scratch)
+	cpuA, errno := srv.renderNodeForPIDScratch(nodeCPUInfo, 1001, &scratch)
 	if errno != 0 || strings.Count(string(cpuA), "processor\t:") != 6 {
 		t.Fatalf("ctrA cpuinfo expected 6 CPUs (CPUOverride), errno=%d:\n%s", errno, string(cpuA))
 	}
 
 	// Container B: CPURoundingFloor on 250000/100000 = 2 CPUs.
-	cpuB, errno := srv.renderNodeForPIDWithScratch(nodeCPUInfo, 1002, &scratch)
+	cpuB, errno := srv.renderNodeForPIDScratch(nodeCPUInfo, 1002, &scratch)
 	if errno != 0 || strings.Count(string(cpuB), "processor\t:") != 2 {
 		t.Fatalf("ctrB cpuinfo expected 2 CPUs (CPURoundingFloor), errno=%d:\n%s", errno, string(cpuB))
 	}
 
 	// DinD sibling falls back to pod-level scope (ViewScopePod -> 8Gi mem, pod PSI, pod swaps).
-	memSib, errno := srv.renderNodeForPIDWithScratch(nodeMeminfo, 1003, &scratch)
+	memSib, errno := srv.renderNodeForPIDScratch(nodeMeminfo, 1003, &scratch)
 	if errno != 0 || parseMeminfoKB(memSib, "MemTotal") != 8*1024*1024 {
 		t.Fatalf("sibling MemTotal = %d errno=%d, want 8Gi", parseMeminfoKB(memSib, "MemTotal"), errno)
 	}
-	swapsSib, errno := srv.renderNodeForPIDWithScratch(nodeSwaps, 1003, &scratch)
+	swapsSib, errno := srv.renderNodeForPIDScratch(nodeSwaps, 1003, &scratch)
 	if errno != 0 || !strings.Contains(string(swapsSib), "/dev/swap\t\t\t\tpartition\t1048576\t\t262144\t\t-2\n") {
 		t.Fatalf("sibling swaps mismatch (errno=%d):\n%s", errno, string(swapsSib))
 	}
 
 	// Pressure CPU (container A vs invalid io.pressure on pod).
-	pCPU, errno := srv.renderNodeForPIDWithScratch(nodePressureCPU, 1001, &scratch)
+	pCPU, errno := srv.renderNodeForPIDScratch(nodePressureCPU, 1001, &scratch)
 	if errno != 0 || string(pCPU) != "some avg10=1.25 avg60=0.50 avg300=0.10 total=99\n" {
 		t.Fatalf("ctrA cpu pressure = %q errno=%d", string(pCPU), errno)
 	}
-	pIO, errno := srv.renderNodeForPIDWithScratch(nodePressureIO, 1003, &scratch)
+	pIO, errno := srv.renderNodeForPIDScratch(nodePressureIO, 1003, &scratch)
 	if errno != 0 || string(pIO) != "some avg10=0.00 avg60=0.00 avg300=0.00 total=0\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n" {
 		t.Fatalf("sibling invalid io.pressure fallback = %q errno=%d", string(pIO), errno)
 	}
 
 	// Loadavg and Stat with live ProcCounts (including procs_blocked from LoadAvgSnapshot).
-	la, errno := srv.renderNodeForPIDWithScratch(nodeLoadavg, 1003, &scratch)
+	la, errno := srv.renderNodeForPIDScratch(nodeLoadavg, 1003, &scratch)
 	if errno != 0 || !strings.Contains(string(la), " 2/4 1004\n") {
 		t.Fatalf("sibling loadavg = %q errno=%d", string(la), errno)
 	}
-	stOut, errno := srv.renderNodeForPIDWithScratch(nodeStat, 1003, &scratch)
+	stOut, errno := srv.renderNodeForPIDScratch(nodeStat, 1003, &scratch)
 	if errno != 0 || !strings.Contains(string(stOut), "\nprocesses 4\nprocs_running 2\nprocs_blocked 1\n") {
 		t.Fatalf("sibling stat = %q errno=%d", string(stOut), errno)
 	}
 
-	// Check ServerStatus counters (EACCES pid 2000 + ctrA + sibling = 3 meminfo requests).
+	// Check ServerStatus counters (ctrA + sibling = 2 rendered meminfo requests;
+	// the EACCES caller is rejected before rendering).
 	status := srv.buildStatus()
-	if status.Workers != 4 || status.RegisteredStates != 1 || !status.LoadAvgEnabled || status.TrackedLoadAvgCgroups < 1 {
+	if status.Workers != 4 || status.RegisteredContainers != 2 || !status.LoadAvgEnabled || status.TrackedLoadAvgCgroups < 1 {
 		t.Fatalf("unexpected status summary: %+v", status)
 	}
-	if status.NodeRequests["meminfo"] != 3 || status.NodeRequests["loadavg"] != 1 {
+	if status.NodeRequests["meminfo"] != 2 || status.NodeRequests["loadavg"] != 1 {
 		t.Fatalf("unexpected NodeRequests: %+v", status.NodeRequests)
 	}
 
@@ -254,11 +237,6 @@ func TestServerScopeOverridesAndVirtualNodes(t *testing.T) {
 func TestHandoffStatusAndShutdown(t *testing.T) {
 	dir := t.TempDir()
 	sockPath := filepath.Join(dir, "handoff.sock")
-	stateDir := filepath.Join(dir, "state")
-	if err := os.MkdirAll(stateDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-
 	var pipeFDs [2]int
 	if err := unix.Pipe2(pipeFDs[:], unix.O_CLOEXEC|unix.O_NONBLOCK); err != nil {
 		t.Fatal(err)
@@ -273,22 +251,14 @@ func TestHandoffStatusAndShutdown(t *testing.T) {
 		_ = unix.Close(dummyFDs[1])
 	}()
 
-	srv := &Server{
-		MountPoint:   filepath.Join(dir, "nonexistent-mount"),
-		StateDir:     stateDir,
-		HandoffSock:  sockPath,
-		Version:      "0.2.0",
-		store:        NewStateStore(stateDir),
-		workers:      8,
-		defaultScope: ViewScopeContainer,
-		startedAt:    time.Now(),
-		fuseFD:       dummyFDs[0],
-		stopPipeR:    pipeFDs[0],
-		stopPipeW:    pipeFDs[1],
-		loopDone:     make(chan struct{}),
-		handles:      make(map[uint64]*openHandle),
-		pidHandles:   make(map[uint32]int),
-	}
+	srv := newTestServer(t, dir, filepath.Join(dir, "cgroup"), filepath.Join(dir, "proc"), ViewScopeContainer)
+	srv.MountPoint = filepath.Join(dir, "nonexistent-mount")
+	srv.HandoffSock = sockPath
+	srv.Version = "0.2.0"
+	srv.workers = 8
+	srv.fuseFD = dummyFDs[0]
+	srv.stopPipeR = pipeFDs[0]
+	srv.stopPipeW = pipeFDs[1]
 	srv.totalRequests.Store(7)
 	srv.totalErrors.Store(2)
 	srv.eaccesErrors.Store(1)
@@ -385,7 +355,6 @@ func TestReadCgroupCPUSetEffectiveFallback(t *testing.T) {
 	tmp := t.TempDir()
 	cgRoot := filepath.Join(tmp, "cgroup")
 	procRoot := filepath.Join(tmp, "proc")
-	stateDir := filepath.Join(tmp, "state")
 
 	podUID := "22345678-1234-1234-1234-123456789abc"
 	podRel := "/kubepods.slice/kubepods-pod22345678_1234_1234_1234_123456789abc.slice"
@@ -429,46 +398,30 @@ func TestReadCgroupCPUSetEffectiveFallback(t *testing.T) {
 		}
 	}
 
-	if err := SavePodState(stateDir, PodState{
-		PodUID:      podUID,
-		PodKey:      "p-2222333344445555",
+	srv := newTestServer(t, tmp, cgRoot, procRoot, ViewScopePod, ContainerRecord{
 		ContainerID: "ctrFallback",
+		PodUID:      podUID,
 		CPULimit:    wantLimit,
-		Containers: map[string]ContainerState{
-			"ctrFallback": {
-				ContainerID: "ctrFallback",
-				CPULimit:    wantLimit,
-				Scope:       ViewScopeContainer,
-			},
-		},
-	}); err != nil {
-		t.Fatal(err)
-	}
-
-	srv := &Server{
-		StateDir:     stateDir,
-		CgroupRoot:   cgRoot,
-		Version:      "0.2.0-test",
-		store:        NewStateStore(stateDir),
-		workers:      2,
-		defaultScope: ViewScopePod,
-		procRoot:     procRoot,
-		cpuInfoByNum: make(map[int][]byte),
-	}
+		Scope:       ViewScopeContainer,
+	})
+	srv.hostCPUs = hostCPUs
 
 	var scratch [8192]byte
-	if got := srv.readCgroupCPUSetFast(podDir, &scratch); got != 0 {
-		t.Fatalf("readCgroupCPUSetFast(pod absent cpuset.cpus, effective=%q) = %d, want 0", strings.TrimSpace(allCPUs), got)
+	if got := srv.readCgroupCPUSet(podDir, &scratch); got != 0 {
+		t.Fatalf("readCgroupCPUSet(pod absent cpuset.cpus, effective=%q) = %d, want 0", strings.TrimSpace(allCPUs), got)
 	}
-	if got := srv.readCgroupCPUSetFast(ctrDir, &scratch); got != 0 {
-		t.Fatalf("readCgroupCPUSetFast(ctr empty cpuset.cpus, effective=%q) = %d, want 0", strings.TrimSpace(allCPUs), got)
+	if got := srv.readCgroupCPUSet(ctrDir, &scratch); got != 0 {
+		t.Fatalf("readCgroupCPUSet(ctr empty cpuset.cpus, effective=%q) = %d, want 0", strings.TrimSpace(allCPUs), got)
 	}
 
-	ctrState, hasState := srv.store.LookupContainer(podUID, "ctrFallback")
-	if got := srv.effectiveCPUs(ctrDir, podDir, ctrState, hasState, &scratch); got != wantLimit {
+	sr, ok := srv.slab.LookupContainer("ctrFallback")
+	if !ok {
+		t.Fatal("ctrFallback not registered")
+	}
+	if got := srv.effectiveCPUs(ctrDir, podDir, &sr.Rec, &scratch); got != wantLimit {
 		t.Fatalf("effectiveCPUs = %d, want fallback st.CPULimit=%d (hostCPUs=%d)", got, wantLimit, hostCPUs)
 	}
-	cpuOut, errno := srv.renderNodeForPIDWithScratch(nodeCPUInfo, 3001, &scratch)
+	cpuOut, errno := srv.renderNodeForPIDScratch(nodeCPUInfo, 3001, &scratch)
 	if errno != 0 || strings.Count(string(cpuOut), "processor\t:") != wantLimit {
 		t.Fatalf("cpuinfo expected %d CPUs from st.CPULimit fallback, errno=%d:\n%s", wantLimit, errno, string(cpuOut))
 	}
@@ -477,10 +430,10 @@ func TestReadCgroupCPUSetEffectiveFallback(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(ctrDir, "cpuset.cpus.effective"), []byte("0\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		if got := srv.readCgroupCPUSetFast(ctrDir, &scratch); got != 1 {
-			t.Fatalf("readCgroupCPUSetFast(restricted effective=0) = %d, want 1", got)
+		if got := srv.readCgroupCPUSet(ctrDir, &scratch); got != 1 {
+			t.Fatalf("readCgroupCPUSet(restricted effective=0) = %d, want 1", got)
 		}
-		if got := srv.effectiveCPUs(ctrDir, podDir, ctrState, hasState, &scratch); got != 1 {
+		if got := srv.effectiveCPUs(ctrDir, podDir, &sr.Rec, &scratch); got != 1 {
 			t.Fatalf("effectiveCPUs(restricted effective=0) = %d, want 1", got)
 		}
 	}
@@ -491,10 +444,10 @@ func TestReadCgroupCPUSetEffectiveFallback(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(ctrDir, "cpuset.cpus"), []byte("0\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if got := srv.readCgroupCPUSetFast(ctrDir, &scratch); got != 1 {
-		t.Fatalf("readCgroupCPUSetFast(explicit cpuset.cpus=0) = %d, want 1", got)
+	if got := srv.readCgroupCPUSet(ctrDir, &scratch); got != 1 {
+		t.Fatalf("readCgroupCPUSet(explicit cpuset.cpus=0) = %d, want 1", got)
 	}
-	if got := srv.effectiveCPUs(ctrDir, podDir, ctrState, hasState, &scratch); got != 1 {
+	if got := srv.effectiveCPUs(ctrDir, podDir, &sr.Rec, &scratch); got != 1 {
 		t.Fatalf("effectiveCPUs(explicit cpuset.cpus=0) = %d, want 1", got)
 	}
 }
@@ -503,7 +456,6 @@ func TestSwapMaxZeroOverridesPodLimit(t *testing.T) {
 	tmp := t.TempDir()
 	cgRoot := filepath.Join(tmp, "cgroup")
 	procRoot := filepath.Join(tmp, "proc")
-	stateDir := filepath.Join(tmp, "state")
 
 	podUID := "32345678-1234-1234-1234-123456789abc"
 	podRel := "/kubepods.slice/kubepods-pod32345678_1234_1234_1234_123456789abc.slice"
@@ -551,32 +503,13 @@ func TestSwapMaxZeroOverridesPodLimit(t *testing.T) {
 		}
 	}
 
-	if err := SavePodState(stateDir, PodState{
-		PodUID:      podUID,
-		PodKey:      "p-3333444455556666",
-		ContainerID: "ctrZero",
-		CPULimit:    2,
-		Containers: map[string]ContainerState{
-			"ctrZero": {ContainerID: "ctrZero", CPULimit: 2, Scope: ViewScopeContainer},
-			"ctrMax":  {ContainerID: "ctrMax", CPULimit: 2, Scope: ViewScopeContainer},
-		},
-	}); err != nil {
-		t.Fatal(err)
-	}
-
-	srv := &Server{
-		StateDir:     stateDir,
-		CgroupRoot:   cgRoot,
-		Version:      "0.2.0-test",
-		store:        NewStateStore(stateDir),
-		workers:      2,
-		defaultScope: ViewScopePod,
-		procRoot:     procRoot,
-		cpuInfoByNum: make(map[int][]byte),
-	}
+	srv := newTestServer(t, tmp, cgRoot, procRoot, ViewScopePod,
+		ContainerRecord{ContainerID: "ctrZero", PodUID: podUID, CPULimit: 2, Scope: ViewScopeContainer},
+		ContainerRecord{ContainerID: "ctrMax", PodUID: podUID, CPULimit: 2, Scope: ViewScopeContainer},
+	)
 
 	var scratch [8192]byte
-	memZero, errno := srv.renderNodeForPIDWithScratch(nodeMeminfo, 4001, &scratch)
+	memZero, errno := srv.renderNodeForPIDScratch(nodeMeminfo, 4001, &scratch)
 	if errno != 0 {
 		t.Fatalf("ctrZero meminfo errno = %d", errno)
 	}
@@ -587,7 +520,7 @@ func TestSwapMaxZeroOverridesPodLimit(t *testing.T) {
 		t.Fatalf("ctrZero SwapFree = %d, want 0", got)
 	}
 
-	swapsZero, errno := srv.renderNodeForPIDWithScratch(nodeSwaps, 4001, &scratch)
+	swapsZero, errno := srv.renderNodeForPIDScratch(nodeSwaps, 4001, &scratch)
 	if errno != 0 {
 		t.Fatalf("ctrZero swaps errno = %d", errno)
 	}
@@ -596,12 +529,49 @@ func TestSwapMaxZeroOverridesPodLimit(t *testing.T) {
 	}
 
 	// Container with memory.swap.max="max" inherits pod memory.swap.max=1Gi.
-	memMax, errno := srv.renderNodeForPIDWithScratch(nodeMeminfo, 4002, &scratch)
+	memMax, errno := srv.renderNodeForPIDScratch(nodeMeminfo, 4002, &scratch)
 	if errno != 0 || parseMeminfoKB(memMax, "SwapTotal") != 1048576 {
 		t.Fatalf("ctrMax SwapTotal = %d errno=%d, want 1048576", parseMeminfoKB(memMax, "SwapTotal"), errno)
 	}
-	swapsMax, errno := srv.renderNodeForPIDWithScratch(nodeSwaps, 4002, &scratch)
+	swapsMax, errno := srv.renderNodeForPIDScratch(nodeSwaps, 4002, &scratch)
 	if errno != 0 || !strings.Contains(string(swapsMax), "/dev/swap\t\t\t\tpartition\t1048576\t\t262144\t\t-2\n") {
 		t.Fatalf("ctrMax swaps mismatch errno=%d:\n%s", errno, string(swapsMax))
 	}
+}
+
+// newTestServer builds a Server backed by a fresh slab holding recs.
+func newTestServer(t testing.TB, tmp, cgRoot, procRoot string, scope ViewScope, recs ...ContainerRecord) *Server {
+	t.Helper()
+	slabPath := filepath.Join(tmp, SlabFileName)
+	w, err := OpenSlabWriter(slabPath, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range recs {
+		if _, err := w.Upsert(&recs[i]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	w.Close()
+	srv := NewServer(ServerConfig{
+		CgroupRoot: cgRoot,
+		ProcRoot:   procRoot,
+		SysRoot:    filepath.Join(tmp, "sys"),
+		SlabPath:   slabPath,
+		Version:    "test",
+		Options:    FuseOptions{Workers: 2, DefaultScope: scope, DisableLoadAvg: true},
+	})
+	t.Cleanup(func() {
+		srv.slab.Close()
+		srv.dirfds.closeAll()
+	})
+	return srv
+}
+
+func (s *Server) renderNodeForPIDScratch(nodeID uint64, pid uint32, scratch *[8192]byte) ([]byte, int32) {
+	id := s.resolveCaller(pid, scratch)
+	if isRootFile(nodeID) && id.ctrCg == "" {
+		return nil, -int32(unix.EACCES)
+	}
+	return s.renderNode(nodeID, &id, pid, scratch)
 }

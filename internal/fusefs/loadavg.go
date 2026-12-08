@@ -25,7 +25,7 @@ import (
 const (
 	defaultLoadAvgInterval = 5 * time.Second
 	loadAvgIdleTTL         = 10 * time.Minute
-	maxTrackedCgroups      = 4096
+	maxTrackedCgroups      = 16384
 
 	// Linux kernel EWMA decay constants for the standard 5s sample interval
 	// (kernel/sched/loadavg.c).
