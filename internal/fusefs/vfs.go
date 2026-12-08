@@ -27,7 +27,7 @@ import (
 //
 //	bit 63      1 (dynamic)
 //	bits 62..40 slab slot (23 bits)
-//	bits 39..32 slot generation (low 8 bits) -> stale IDs fail with ESTALE
+//	bits 39..32 slot generation (low 8 bits) -> stale IDs fail with ENOENT
 //	bits 31..16 item (CPU index, NUMA node, or disk index)
 //	bits 15..0  leaf = template<<6 | sub
 //

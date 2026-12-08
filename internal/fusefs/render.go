@@ -980,16 +980,23 @@ func RenderNodeMeminfo(node int, hostMemTotalKB int64, in MemInputs, share, tota
 		return nil
 	}
 	scale := func(v int64) int64 { return v * int64(share) / int64(total) }
+	nodeTotal := scale(ov[ovMemTotal])
+	nodeFree := scale(ov[ovMemFree])
 	out := make([]byte, 0, 1024)
+	var numBuf [24]byte
 	for _, f := range nodeMeminfoFields {
 		var v int64
 		switch f.idx {
+		case ovMemTotal:
+			v = nodeTotal
+		case ovMemFree:
+			v = nodeFree
 		case -1:
-			v = ov[ovMemTotal] - ov[ovMemFree]
+			v = nodeTotal - nodeFree
 		case -2:
-			v = ov[ovCached] + ov[ovShmem]
+			v = scale(ov[ovCached] + ov[ovShmem])
 		default:
-			v = ov[f.idx]
+			v = scale(ov[f.idx])
 		}
 		out = append(out, "Node "...)
 		out = strconv.AppendInt(out, int64(node), 10)
@@ -999,7 +1006,7 @@ func RenderNodeMeminfo(node int, hostMemTotalKB int64, in MemInputs, share, tota
 		for pad := len(f.label) + 1; pad < 16; pad++ {
 			out = append(out, ' ')
 		}
-		num := strconv.AppendInt(nil, scale(v), 10)
+		num := strconv.AppendInt(numBuf[:0], v, 10)
 		for pad := len(num); pad < 8; pad++ {
 			out = append(out, ' ')
 		}

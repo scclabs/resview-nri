@@ -802,15 +802,20 @@ const slabRecheckInterval = time.Second
 
 // refresh (re)maps the slab when it appears, is replaced, or grows.
 func (r *SlabReader) refresh() {
+	if r.path == "" {
+		return
+	}
 	now := time.Now().UnixNano()
 	r.mu.RLock()
 	mem := r.mem
 	needGrow := mem != nil && int(loadWord(mem, hdrCap*8)) > r.mapCap
 	r.mu.RUnlock()
-	if !needGrow && now < r.nextOpen.Load() {
+	if mem != nil && !needGrow && now < r.nextOpen.Load() {
 		return
 	}
-	r.nextOpen.Store(now + int64(slabRecheckInterval))
+	if mem != nil {
+		r.nextOpen.Store(now + int64(slabRecheckInterval))
+	}
 
 	var st unix.Stat_t
 	statErr := unix.Stat(r.path, &st)
@@ -849,6 +854,7 @@ func (r *SlabReader) refresh() {
 		_ = r.f.Close()
 	}
 	r.f, r.mem, r.mapCap, r.ino = f, nm, capacity, uint64(fst.Ino)
+	r.nextOpen.Store(now + int64(slabRecheckInterval))
 	r.mapGen.Add(1)
 	r.recMu.Lock()
 	clear(r.recCache)
@@ -920,7 +926,12 @@ func (r *SlabReader) rebuildIndex() bool {
 	podIdx := make(map[string]uint32, hint)
 	var words slotWords
 	r.mu.RLock()
+	if r.mem == nil {
+		r.mu.RUnlock()
+		return false
+	}
 	gen = r.mapGen.Load()
+	counter = loadWord(r.mem, hdrChange*8)
 	for s := 0; s < r.mapCap; s++ {
 		if loadWord(r.mem, slotOff(uint32(s))+wKey*8) == 0 {
 			continue
@@ -937,7 +948,9 @@ func (r *SlabReader) rebuildIndex() bool {
 	r.mu.RUnlock()
 
 	r.idxMu.Lock()
-	r.keyIdx, r.podIdx, r.idxCounter, r.idxMapGen, r.idxValid = keyIdx, podIdx, counter, gen, true
+	if !r.idxValid || gen > r.idxMapGen || (gen == r.idxMapGen && counter >= r.idxCounter) {
+		r.keyIdx, r.podIdx, r.idxCounter, r.idxMapGen, r.idxValid = keyIdx, podIdx, counter, gen, true
+	}
 	r.idxMu.Unlock()
 	return true
 }

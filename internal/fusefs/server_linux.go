@@ -68,29 +68,11 @@ const (
 
 	maxFuseIOSize = 131072
 
-	defaultFuseWorkers = 4
-	maxFuseWorkers     = 32
-	maxFuseLogBytes    = 10 * 1024 * 1024 // 10 MiB
+	maxFuseLogBytes = 10 * 1024 * 1024 // 10 MiB
 
 	hostMeminfoTTL = 5 * time.Second
 	hostCPUInfoTTL = 10 * time.Second
 )
-
-func normalizeFuseWorkers(w int) int {
-	if w <= 0 {
-		return defaultFuseWorkers
-	}
-	if w > maxFuseWorkers {
-		return maxFuseWorkers
-	}
-	return w
-}
-
-func normalizeFuseOptions(opts FuseOptions) FuseOptions {
-	opts.Workers = normalizeFuseWorkers(opts.Workers)
-	opts.DefaultScope = ParseViewScope(string(opts.DefaultScope))
-	return opts
-}
 
 type fuseInHeader struct {
 	Len     uint32
@@ -339,18 +321,31 @@ func EnsureFuseDaemon(selfBin, runtimeRoot, version string, opts FuseOptions, lo
 	handoffSock := filepath.Join(runtimeRoot, "handoff.sock")
 
 	runningVer, alive := PingHandoff(handoffSock)
-	if alive && runningVer == version {
-		if _, err := os.Stat(filepath.Join(fuseDir, "meminfo")); err == nil {
-			logf("Detached FUSE server already healthy mount=%s version=%s", fuseDir, runningVer)
-			return nil
+	var oldPID int
+	if alive {
+		st, err := QueryStatus(handoffSock)
+		if err == nil && st != nil {
+			oldPID = st.PID
+			if StatusMatchesConfig(st, version, opts) {
+				if _, statErr := os.Stat(filepath.Join(fuseDir, "meminfo")); statErr == nil {
+					logf("Detached FUSE server already healthy mount=%s version=%s workers=%d scope=%s loadAvg=%v",
+						fuseDir, runningVer, st.Workers, st.DefaultScope, st.LoadAvgEnabled)
+					return nil
+				}
+			}
 		}
 	}
 
-	// A same-version server that is alive but not serving (e.g. its mount was
-	// lazily detached) is replaced via takeover as well.
+	// A same-version server whose options changed (e.g. scope/workers/loadavg)
+	// or whose mount was lazily detached is replaced via live takeover too.
 	takeover := alive
 	if takeover {
-		logf("Upgrading detached FUSE server via live fd takeover from=%s to=%s", runningVer, version)
+		if runningVer == version {
+			logf("Reconfiguring detached FUSE server via live fd takeover version=%s workers=%d scope=%s loadAvg=%v",
+				version, opts.Workers, opts.DefaultScope, !opts.DisableLoadAvg)
+		} else {
+			logf("Upgrading detached FUSE server via live fd takeover from=%s to=%s", runningVer, version)
+		}
 	} else {
 		logf("Spawning detached FUSE server mount=%s version=%s workers=%d defaultScope=%s loadAvg=%v",
 			fuseDir, version, opts.Workers, opts.DefaultScope, !opts.DisableLoadAvg)
@@ -387,7 +382,7 @@ func EnsureFuseDaemon(selfBin, runtimeRoot, version string, opts FuseOptions, lo
 
 	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
-		if ver, ok := PingHandoff(handoffSock); ok && ver == version {
+		if st, err := QueryStatus(handoffSock); err == nil && StatusMatchesConfig(st, version, opts) && (!takeover || oldPID == 0 || st.PID != oldPID) {
 			if _, statErr := os.Stat(filepath.Join(fuseDir, "meminfo")); statErr == nil {
 				return nil
 			}
@@ -858,6 +853,7 @@ func (s *Server) buildStatus() ServerStatus {
 		RegisteredContainers:  s.slab.Count(),
 		SlabCapacity:          s.slab.Capacity(),
 		LoadAvgEnabled:        loadAvgEnabled,
+		DefaultScope:          s.defaultScope,
 		CapabilitiesDropped:   s.capsDropped,
 		NodeRequests:          nodeReqs,
 	}

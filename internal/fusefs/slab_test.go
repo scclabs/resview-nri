@@ -419,3 +419,29 @@ func TestSlabUpdateCPUInPlace(t *testing.T) {
 		t.Fatal("UpdateCPU on unknown container returned true")
 	}
 }
+
+func TestSlabReaderColdStartNoDelay(t *testing.T) {
+	path := filepath.Join(t.TempDir(), SlabFileName)
+	r := NewSlabReader(path)
+	defer r.Close()
+
+	// Probe before state.slab exists (simulates FUSE server booting ahead of writer).
+	if _, ok := r.LookupContainer("ctr-cold"); ok {
+		t.Fatal("expected miss before slab exists")
+	}
+
+	w, err := OpenSlabWriter(path, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	rec := fullRecord("ctr-cold")
+	if _, err := w.Upsert(&rec); err != nil {
+		t.Fatal(err)
+	}
+
+	// Must map immediately without waiting for the 1s recheck interval.
+	if sr, ok := r.LookupContainer("ctr-cold"); !ok || sr.Rec.ContainerID != "ctr-cold" {
+		t.Fatalf("cold-start lookup failed immediately after writer created slab: ok=%v", ok)
+	}
+}

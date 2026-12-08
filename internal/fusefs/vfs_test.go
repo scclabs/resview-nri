@@ -267,6 +267,26 @@ func TestRenderNodeMeminfo(t *testing.T) {
 	if RenderNodeMeminfo(0, 64<<20, in, 0, 3) != nil || RenderNodeMeminfo(0, 64<<20, in, 4, 3) != nil {
 		t.Fatal("invalid share must render nothing")
 	}
+
+	// Non-divisible 1/3 split: MemFree + MemUsed must still equal MemTotal.
+	oddIn := MemInputs{MemMax: 100 << 10, MemCurrent: 65 << 10}
+	odd := string(RenderNodeMeminfo(0, 64<<20, oddIn, 1, 3))
+	for _, want := range []string{
+		"Node 0 MemTotal:             33 kB\n",
+		"Node 0 MemFree:              11 kB\n",
+		"Node 0 MemUsed:              22 kB\n",
+	} {
+		if !strings.Contains(odd, want) {
+			t.Fatalf("missing %q in non-divisible split:\n%s", want, odd)
+		}
+	}
+
+	allocs := testing.AllocsPerRun(50, func() {
+		_ = RenderNodeMeminfo(0, 64<<20, in, 1, 3)
+	})
+	if allocs > 1 {
+		t.Fatalf("RenderNodeMeminfo allocs = %.0f, want <= 1", allocs)
+	}
 }
 
 func TestHostTopologyFallsBackWithoutSysfs(t *testing.T) {

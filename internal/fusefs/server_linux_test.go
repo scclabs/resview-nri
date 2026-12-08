@@ -214,10 +214,24 @@ func TestServerScopeOverridesAndVirtualNodes(t *testing.T) {
 		t.Fatalf("sibling stat = %q errno=%d", string(stOut), errno)
 	}
 
+	// Per-NUMA-node meminfo is cached across repeated reads within 50ms.
+	keyA, _ := ParseContainerKey(ContainerKey("ctrA"))
+	srA, _ := srv.slab.LookupKey(keyA)
+	nodeMemID := encodeDyn(srA.Slot, srA.Gen, 0, tNodeMeminfo, 0)
+	hitsBefore := srv.renderHits.Load()
+	nm1, errno1 := srv.renderNodeForPIDScratch(nodeMemID, 1001, &scratch)
+	nm2, errno2 := srv.renderNodeForPIDScratch(nodeMemID, 1001, &scratch)
+	if errno1 != 0 || errno2 != 0 || string(nm1) != string(nm2) || !strings.Contains(string(nm1), "Node 0 MemTotal:") {
+		t.Fatalf("node0/meminfo failed: err=(%d,%d)\n%s", errno1, errno2, string(nm1))
+	}
+	if srv.renderHits.Load() != hitsBefore+1 {
+		t.Fatalf("tNodeMeminfo second read should hit render cache: hits=%d, want %d", srv.renderHits.Load(), hitsBefore+1)
+	}
+
 	// Check ServerStatus counters (ctrA + sibling = 2 rendered meminfo requests;
 	// the EACCES caller is rejected before rendering).
 	status := srv.buildStatus()
-	if status.Workers != 4 || status.RegisteredContainers != 2 || !status.LoadAvgEnabled || status.TrackedLoadAvgCgroups < 1 {
+	if status.Workers != 4 || status.RegisteredContainers != 2 || !status.LoadAvgEnabled || status.DefaultScope != ViewScopePod || status.TrackedLoadAvgCgroups < 1 {
 		t.Fatalf("unexpected status summary: %+v", status)
 	}
 	if status.NodeRequests["meminfo"] != 2 || status.NodeRequests["loadavg"] != 1 {
@@ -296,7 +310,7 @@ func TestHandoffStatusAndShutdown(t *testing.T) {
 	if err != nil {
 		t.Fatalf("QueryStatus: %v", err)
 	}
-	if st.Version != "0.2.0" || st.Workers != 8 || st.TotalRequests != 7 || st.EACCESErrors != 1 || st.EMFILEErrors != 1 || st.NodeRequests["meminfo"] != 5 {
+	if st.Version != "0.2.0" || st.Workers != 8 || st.DefaultScope != ViewScopeContainer || st.TotalRequests != 7 || st.EACCESErrors != 1 || st.EMFILEErrors != 1 || st.NodeRequests["meminfo"] != 5 {
 		t.Fatalf("unexpected QueryStatus: %+v", st)
 	}
 

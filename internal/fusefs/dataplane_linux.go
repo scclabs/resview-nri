@@ -808,12 +808,22 @@ func (s *Server) renderNode(nodeID uint64, id *callerIdentity, pid uint32, scrat
 			if id.ctrCg == "" {
 				return nil, -int32(unix.EACCES)
 			}
+			sr, exact := s.lookupRecord(id)
+			seq := v.sr.Seq
+			if sr != nil && exact && sr.Slot != v.sr.Slot {
+				seq ^= sr.Seq * 0x9e3779b97f4a7c15
+			}
+			key := renderKey{node: nodeID, ctrCg: id.ctrCg, slot: v.sr.Slot, seq: seq, exact: exact}
+			now := time.Now().UnixNano()
+			if data, ok := s.renderCached(&key, now); ok {
+				return data, 0
+			}
 			tmpl := s.getMeminfoTemplate()
 			if tmpl == nil {
 				return nil, -int32(unix.EIO)
 			}
 			var ownRec *ContainerRecord
-			if sr, exact := s.lookupRecord(id); sr != nil && exact {
+			if sr != nil && exact {
 				ownRec = &sr.Rec
 			}
 			in := s.memInputs(id.ctrCg, id.podCg, s.statsCgroup(id, ownRec), ownRec, scratch)
@@ -822,6 +832,7 @@ func (s *Server) renderNode(nodeID uint64, id *callerIdentity, pid uint32, scrat
 			if out == nil {
 				return nil, -int32(unix.EACCES)
 			}
+			s.renderStore(&key, out, now)
 			return out, 0
 		}
 		return v.render(d), 0

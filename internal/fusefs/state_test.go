@@ -133,3 +133,42 @@ func TestExtractContainerIDFromCgroup(t *testing.T) {
 		}
 	}
 }
+
+func TestStatusMatchesConfig(t *testing.T) {
+	baseOpts := FuseOptions{Workers: 4, DisableLoadAvg: false, DefaultScope: ViewScopePod}
+	matching := &ServerStatus{
+		Version:        "1.0.0",
+		Workers:        4,
+		LoadAvgEnabled: true,
+		DefaultScope:   ViewScopePod,
+	}
+	if !StatusMatchesConfig(matching, "1.0.0", baseOpts) {
+		t.Fatal("expected matching status to return true")
+	}
+	// Normalization: Workers <= 0 defaults to 4 and empty scope defaults to container.
+	normOpts := FuseOptions{Workers: 0, DisableLoadAvg: false, DefaultScope: ""}
+	normStatus := &ServerStatus{Version: "1.0.0", Workers: 4, LoadAvgEnabled: true, DefaultScope: ViewScopeContainer}
+	if !StatusMatchesConfig(normStatus, "1.0.0", normOpts) {
+		t.Fatal("expected normalized opts to match")
+	}
+	if StatusMatchesConfig(nil, "1.0.0", baseOpts) {
+		t.Fatal("expected nil status to return false")
+	}
+	cases := []struct {
+		name string
+		mod  func(*ServerStatus)
+	}{
+		{"version", func(s *ServerStatus) { s.Version = "1.0.1" }},
+		{"workers", func(s *ServerStatus) { s.Workers = 8 }},
+		{"loadavg", func(s *ServerStatus) { s.LoadAvgEnabled = false }},
+		{"scope_pod_vs_container", func(s *ServerStatus) { s.DefaultScope = ViewScopeContainer }},
+		{"scope_empty", func(s *ServerStatus) { s.DefaultScope = "" }},
+	}
+	for _, tc := range cases {
+		st := *matching
+		tc.mod(&st)
+		if StatusMatchesConfig(&st, "1.0.0", baseOpts) {
+			t.Errorf("%s mismatch unexpectedly returned true", tc.name)
+		}
+	}
+}
