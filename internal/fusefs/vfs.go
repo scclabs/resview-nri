@@ -89,6 +89,7 @@ const (
 	tNodeCPUList = 66
 	tNodeCPUMap  = 67
 	tNodeDist    = 68
+	tNodeMeminfo = 69
 	tBlkDir      = 80
 	tBlkDev      = 81
 	tBlkSize     = 82
@@ -207,7 +208,15 @@ func isDirTemplate(t int) bool {
 func isProcTemplate(t int) bool { return t == tPartitions }
 
 // isDynamicTemplate reports files whose content depends on the caller cgroup.
-func isDynamicTemplate(t int) bool { return t == tBlkStat }
+func isDynamicTemplate(t int) bool { return t == tBlkStat || t == tNodeMeminfo }
+
+// nodeShare returns the CPU count of virtual NUMA node i and the total.
+func (v *slotView) nodeShare(i int) (cpus, total int) {
+	if i < 0 || i >= len(v.cpu.nodes) {
+		return 0, 0
+	}
+	return len(v.cpu.nodes[i].cpus), v.cpu.n
+}
 
 // vfsEntry is one directory entry.
 type vfsEntry struct {
@@ -276,7 +285,7 @@ func (v *slotView) validNode(d dynNode) bool {
 		return cpuOK && cv.cpus[d.item].regs[d.tmpl-tRegsFile0] != ""
 	case d.tmpl >= tNodeTop0 && d.tmpl <= tNodeTopEnd:
 		return d.item == 0
-	case d.tmpl == tNodeDir || d.tmpl == tNodeCPUList || d.tmpl == tNodeCPUMap || d.tmpl == tNodeDist:
+	case d.tmpl == tNodeDir || d.tmpl == tNodeCPUList || d.tmpl == tNodeCPUMap || d.tmpl == tNodeDist || d.tmpl == tNodeMeminfo:
 		return d.item < len(cv.nodes)
 	case d.tmpl >= tBlkDir && d.tmpl <= tBlkPhySec:
 		_, ok := v.disk(d.item)
@@ -372,6 +381,7 @@ func (v *slotView) list(d dynNode) []vfsEntry {
 		file("cpulist", d.item, tNodeCPUList, 0)
 		file("cpumap", d.item, tNodeCPUMap, 0)
 		file("distance", d.item, tNodeDist, 0)
+		file("meminfo", d.item, tNodeMeminfo, 0)
 	case tSysBlock:
 		for i, dev := range v.sr.Rec.BlockDevices {
 			dir(dev.Name, i, tBlkDir, 0)

@@ -21,6 +21,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -341,5 +342,80 @@ func TestSlabSecondWriterTimesOut(t *testing.T) {
 	}
 	if time.Since(start) > 5*time.Second {
 		t.Fatal("lock timeout not honored")
+	}
+}
+
+func TestSlabPodIndexAcrossReopen(t *testing.T) {
+	path := filepath.Join(t.TempDir(), SlabFileName)
+	w, err := OpenSlabWriter(path, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const other = "aaaaaaaa-1234-1234-1234-123456789abc"
+	for i := range 2000 { // forces growth past the initial capacity
+		rec := fullRecord(fmt.Sprintf("ctr-%d", i))
+		if i%2 == 1 {
+			rec.PodUID = other
+		}
+		if _, err := w.Upsert(&rec); err != nil {
+			t.Fatal(err)
+		}
+	}
+	w.Delete("ctr-0")
+	w.Close()
+
+	w2, err := OpenSlabWriter(path, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w2.Close()
+	if n := w2.DeletePod(testPodUID); n != 999 {
+		t.Fatalf("DeletePod after reopen = %d, want 999", n)
+	}
+	if n := w2.DeletePod(testPodUID); n != 0 {
+		t.Fatalf("second DeletePod = %d, want 0", n)
+	}
+	// Moving a container to another pod re-indexes it.
+	rec := fullRecord("ctr-1")
+	rec.PodUID = testPodUID
+	if _, err := w2.Upsert(&rec); err != nil {
+		t.Fatal(err)
+	}
+	if n := w2.DeletePod(other); n != 999 {
+		t.Fatalf("DeletePod(other) = %d, want 999", n)
+	}
+	if w2.Len() != 1 || w2.DeletePod(testPodUID) != 1 || w2.Len() != 0 {
+		t.Fatalf("pod index out of sync: len=%d", w2.Len())
+	}
+}
+
+func TestSlabUpdateCPUInPlace(t *testing.T) {
+	w, r, _ := openTestSlab(t)
+	rec := fullRecord("ctr-upd")
+	slot, err := w.Upsert(&rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before, _ := r.LookupContainer("ctr-upd")
+	cpus := []int{4, 5, 5, 6} // sorted with a duplicate: must not be mutated
+	if !w.UpdateCPU("ctr-upd", CPUUpdate{CPULimit: 7, CPURounding: CPURoundingCeil, TopologyMode: TopologyVirtual, CPUSet: cpus}) {
+		t.Fatal("UpdateCPU reported unregistered container")
+	}
+	if !slices.Equal(cpus, []int{4, 5, 5, 6}) {
+		t.Fatalf("caller cpuset mutated: %v", cpus)
+	}
+	after, ok := r.LookupContainer("ctr-upd")
+	if !ok || after.Slot != slot || after.Gen != before.Gen {
+		t.Fatalf("slot/gen changed: before=%+v after=%+v", before, after)
+	}
+	want := rec
+	want.CPULimit, want.CPUOverride = 7, 0
+	want.CPURounding, want.TopologyMode = CPURoundingCeil, TopologyVirtual
+	want.CPUSet = []int{4, 5, 6}
+	if !reflect.DeepEqual(after.Rec, want) {
+		t.Fatalf("record after UpdateCPU:\n got %+v\nwant %+v", after.Rec, want)
+	}
+	if w.UpdateCPU("ctr-missing", CPUUpdate{CPULimit: 1}) {
+		t.Fatal("UpdateCPU on unknown container returned true")
 	}
 }

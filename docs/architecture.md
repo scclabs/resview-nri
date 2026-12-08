@@ -138,6 +138,8 @@ host sysfs topology:
   `0..n-1` keeping their real SMT, die, socket, and NUMA grouping and the
   host NUMA distances. `/proc/cpuinfo` uses the same mapping so `lscpu` and
   `/proc/cpuinfo` agree.
+- `sys-node/node<N>/meminfo` is rendered per caller from the same cgroup
+  memory inputs as `/proc/meminfo`, split by the node's share of virtual CPUs.
 - `sys-block/<dev>/stat` is rendered per caller from `io.stat` (plus host
   timings for exclusive devices); the other attributes come from the record.
 

@@ -61,7 +61,7 @@ Served from `<runtimeRoot>/fuse/c/<container-key>/` and synthesized from the con
 | Container Path | Behavior |
 | --- | --- |
 | `/sys/devices/system/cpu` | Clean single-socket CPU topology in `virtual` mode (`online`, `present`, `possible`, `offline`, `isolated`, `kernel_max`, `cpuN/topology`, `cache`, `cpufreq`, `vulnerabilities`), or real host SMT topology when `topology-mode=host` with `cpuset`; includes ARM64 `regs/identification` support. |
-| `/sys/devices/system/node` | Coherent NUMA view (`node0` `cpulist`, `cpumap`, `distance`) matching the container's virtual CPUs in `virtual` mode, or real host NUMA topology when `topology-mode=host` with `cpuset`. |
+| `/sys/devices/system/node` | Coherent NUMA view (`node0` `cpulist`, `cpumap`, `distance`, `meminfo`; per-node memory is the container limit split by each node's share of CPUs, so `numactl --hardware` shows sizes) matching the container's virtual CPUs in `virtual` mode, or real host NUMA topology when `topology-mode=host` with `cpuset`. |
 | `/sys/block` | Block directory containing only container-owned devices (`vda`+), with live `/sys/block/<dev>/stat` for `iostat >= 12.x` and `size`, `queue/*_block_size`, `dev`, and `ro` attributes. |
 | `/proc/partitions` | Filtered partition table listing only container/Pod-owned virtual block devices. |
 

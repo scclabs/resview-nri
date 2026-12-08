@@ -804,6 +804,26 @@ func (s *Server) renderNode(nodeID uint64, id *callerIdentity, pid uint32, scrat
 			}
 			return RenderBlockStatLineDirect(dev, ioRaw, hostRaw), 0
 		}
+		if d.tmpl == tNodeMeminfo {
+			if id.ctrCg == "" {
+				return nil, -int32(unix.EACCES)
+			}
+			tmpl := s.getMeminfoTemplate()
+			if tmpl == nil {
+				return nil, -int32(unix.EIO)
+			}
+			var ownRec *ContainerRecord
+			if sr, exact := s.lookupRecord(id); sr != nil && exact {
+				ownRec = &sr.Rec
+			}
+			in := s.memInputs(id.ctrCg, id.podCg, s.statsCgroup(id, ownRec), ownRec, scratch)
+			share, total := v.nodeShare(d.item)
+			out := RenderNodeMeminfo(d.item, tmpl.HostMemTotalKB, in, share, total)
+			if out == nil {
+				return nil, -int32(unix.EACCES)
+			}
+			return out, 0
+		}
 		return v.render(d), 0
 	}
 	if id.ctrCg == "" {
@@ -840,6 +860,22 @@ func (s *Server) statsCgroup(id *callerIdentity, rec *ContainerRecord) string {
 	return id.ctrCg
 }
 
+// memInputs reads the cgroup memory values behind /proc/meminfo and the
+// per-NUMA-node meminfo files.
+func (s *Server) memInputs(ctrCg, podCg, statsCg string, ownRec *ContainerRecord, scratch *[8192]byte) MemInputs {
+	memMax := minPositive64(s.readCgroupLimit(ctrCg, "memory.max", scratch), s.readCgroupLimit(podCg, "memory.max", scratch))
+	if ownRec != nil && ownRec.MemOverrideBytes > 0 {
+		memMax = ownRec.MemOverrideBytes
+	}
+	return MemInputs{
+		MemMax:     memMax,
+		MemCurrent: s.readCgroupLimit(statsCg, "memory.current", scratch),
+		Stat:       s.readCgroupMemStat(statsCg, scratch),
+		SwapMax:    s.effectiveSwapMax(ctrCg, podCg, scratch),
+		SwapCur:    s.readCgroupLimit(statsCg, "memory.swap.current", scratch),
+	}
+}
+
 func (s *Server) renderRoot(nodeID uint64, id *callerIdentity, sr *SlotRecord, exact bool, pid uint32, scratch *[8192]byte) ([]byte, int32) {
 	// rec carries pod-level facts (disks, start time, rounding) for every
 	// caller; ownRec is set only for the container's own registration, whose
@@ -860,15 +896,8 @@ func (s *Server) renderRoot(nodeID uint64, id *callerIdentity, sr *SlotRecord, e
 		if tmpl == nil {
 			return nil, -int32(unix.EIO)
 		}
-		memMax := minPositive64(s.readCgroupLimit(ctrCg, "memory.max", scratch), s.readCgroupLimit(podCg, "memory.max", scratch))
-		if ownRec != nil && ownRec.MemOverrideBytes > 0 {
-			memMax = ownRec.MemOverrideBytes
-		}
-		memCur := s.readCgroupLimit(statsCg, "memory.current", scratch)
-		memStat := s.readCgroupMemStat(statsCg, scratch)
-		swapMax := s.effectiveSwapMax(ctrCg, podCg, scratch)
-		swapCur := s.readCgroupLimit(statsCg, "memory.swap.current", scratch)
-		out := RenderMeminfoFromTemplate(tmpl, memMax, memCur, memStat, swapMax, swapCur)
+		in := s.memInputs(ctrCg, podCg, statsCg, ownRec, scratch)
+		out := RenderMeminfoFromTemplate(tmpl, in.MemMax, in.MemCurrent, in.Stat, in.SwapMax, in.SwapCur)
 		if out == nil {
 			return nil, -int32(unix.EACCES)
 		}

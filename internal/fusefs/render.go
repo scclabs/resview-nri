@@ -944,6 +944,71 @@ func RenderMeminfoFromTemplate(tmpl *MeminfoTemplate, cgMemMax, cgMemCurrent int
 	return out
 }
 
+// MemInputs are the cgroup memory readings behind /proc/meminfo.
+type MemInputs struct {
+	MemMax, MemCurrent int64
+	Stat               MemStatCounters
+	SwapMax, SwapCur   int64
+}
+
+var nodeMeminfoFields = [...]struct {
+	label string
+	idx   int
+}{
+	{"MemTotal", ovMemTotal}, {"MemFree", ovMemFree}, {"MemUsed", -1},
+	{"SwapCached", ovSwapCached},
+	{"Active", ovActive}, {"Inactive", ovInactive},
+	{"Active(anon)", ovActiveAnon}, {"Inactive(anon)", ovInactiveAnon},
+	{"Active(file)", ovActiveFile}, {"Inactive(file)", ovInactiveFile},
+	{"Unevictable", ovUnevictable}, {"Mlocked", ovMlocked},
+	{"Dirty", ovDirty}, {"Writeback", ovWriteback},
+	{"FilePages", -2}, {"Mapped", ovMapped}, {"AnonPages", ovAnonPages},
+	{"Shmem", ovShmem}, {"KernelStack", ovKernelStack}, {"PageTables", ovPageTables},
+	{"Slab", ovSlab}, {"SReclaimable", ovSReclaimable}, {"SUnreclaim", ovSUnreclaim},
+}
+
+// RenderNodeMeminfo renders /sys/devices/system/node/node<node>/meminfo in
+// the kernel layout. The container's memory is split across its virtual NUMA
+// nodes in proportion to their CPU counts (share/total); numactl and libnuma
+// read MemTotal and MemFree from it.
+func RenderNodeMeminfo(node int, hostMemTotalKB int64, in MemInputs, share, total int) []byte {
+	if share <= 0 || total <= 0 || share > total {
+		return nil
+	}
+	ov, ok := computeMemOverrides(hostMemTotalKB, in.MemMax, in.MemCurrent, in.Stat, in.SwapMax, in.SwapCur)
+	if !ok {
+		return nil
+	}
+	scale := func(v int64) int64 { return v * int64(share) / int64(total) }
+	out := make([]byte, 0, 1024)
+	for _, f := range nodeMeminfoFields {
+		var v int64
+		switch f.idx {
+		case -1:
+			v = ov[ovMemTotal] - ov[ovMemFree]
+		case -2:
+			v = ov[ovCached] + ov[ovShmem]
+		default:
+			v = ov[f.idx]
+		}
+		out = append(out, "Node "...)
+		out = strconv.AppendInt(out, int64(node), 10)
+		out = append(out, ' ')
+		out = append(out, f.label...)
+		out = append(out, ':')
+		for pad := len(f.label) + 1; pad < 16; pad++ {
+			out = append(out, ' ')
+		}
+		num := strconv.AppendInt(nil, scale(v), 10)
+		for pad := len(num); pad < 8; pad++ {
+			out = append(out, ' ')
+		}
+		out = append(out, num...)
+		out = append(out, " kB\n"...)
+	}
+	return out
+}
+
 func parseMeminfoKB(raw []byte, target string) int64 {
 	for len(raw) > 0 {
 		var line []byte

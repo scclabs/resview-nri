@@ -262,6 +262,24 @@ func TestPluginSynchronize(t *testing.T) {
 	if _, err := os.Stat(liveCtrDir); err != nil {
 		t.Fatalf("live legacy view removed: %v", err)
 	}
+
+	// Removing the last legacy container drops its view and the empty pods/ tree;
+	// later removals no longer touch the filesystem.
+	if err := p.RemoveContainer(ctx, pod, live); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(liveCtrDir); !os.IsNotExist(err) {
+		t.Fatalf("legacy container view not removed: %v", err)
+	}
+	if err := p.RemovePodSandbox(ctx, pod); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "pods")); !os.IsNotExist(err) {
+		t.Fatalf("empty pods/ tree not removed: %v", err)
+	}
+	if p.legacyPods.Load() != legacyAbsent {
+		t.Fatalf("legacy state = %d, want absent", p.legacyPods.Load())
+	}
 }
 
 func TestPluginBlockConfigPrefix(t *testing.T) {
