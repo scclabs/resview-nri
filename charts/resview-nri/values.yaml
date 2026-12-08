@@ -11,7 +11,7 @@ nriSocketPath: /var/run/nri/nri.sock
 # Host directory where the static binary is installed for the detached FUSE server.
 optDir: /opt/resview-nri
 
-# Host runtime directory holding the shared FUSE mount, static sysfs views, and state JSONs.
+# Host runtime directory holding the shared FUSE mount and the state.slab table.
 runtimeRoot: /run/resview-nri
 
 pluginName: resview-nri
@@ -22,10 +22,11 @@ logFormat: text
 
 # Number of concurrent FUSE worker goroutines (clamped 1..32).
 fuseWorkers: 4
-# Disable /proc/loadavg EWMA sampling and virtualization.
+# Deprecated alias for policy.disabledModules: [loadavg].
 disableLoadAvg: false
 
 # Default Pod/container policy and fallback behavior (overridable via Pod annotations).
+# An empty excludeNamespaces list excludes nothing.
 policy:
   defaultEnabled: false
   includeNamespaces: []
@@ -34,18 +35,24 @@ policy:
     - kube-public
     - kube-node-lease
   podLabelSelector: {}
-  defaultScope: pod
+  # container: views use the container's own limits; pod: the Pod's aggregate.
+  defaultScope: container
   cpuRounding: ceil
   cpuFallbackRequests: false
   topologyMode: virtual
+  # Globally disabled view modules, e.g. [loadavg, swaps]. See README for names.
   disabledModules: []
 
 # Block device discovery rules for /proc/diskstats, /proc/partitions, and /sys/block.
 blockDevices:
-  priorityMounts:
-    - /mnt/.devbox-rootdisk
-    - /mnt/.devbox-docker
+  # Mount destinations whose backing disks are listed first (vda, vdb, ...).
+  priorityMounts: []
+  # Extra mount destinations never exposed as virtual disks.
   ignoreMounts: []
+  # Mount destinations allowed to expose the host root disk (denied by default).
+  allowHostRootMounts: []
+  # Virtual disk name prefix (lowercase letters, 1-8 chars).
+  diskNamePrefix: vd
 
 # Optional Prometheus metrics listen address (e.g. ":9402"); disabled when empty.
 metrics:

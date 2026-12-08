@@ -23,7 +23,7 @@ import (
 	"io"
 )
 
-// RunOCIHookContainer is Linux-only.
-func RunOCIHookContainer(io.Reader, string, string, string) error {
+// RunOCIHook is Linux-only.
+func RunOCIHook(io.Reader, HookArgs) error {
 	return errors.New("resview-nri --oci-hook is supported on Linux only")
 }

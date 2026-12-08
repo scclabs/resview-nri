@@ -23,11 +23,6 @@ import (
 	"github.com/scclabs/resview-nri/internal/fusefs"
 )
 
-// DiscoverBlockDevices is Linux-only.
-func DiscoverBlockDevices([]*api.Mount) []fusefs.BlockDevice {
-	return nil
-}
-
 // DiscoverBlockDevicesWithConfig is Linux-only.
 func DiscoverBlockDevicesWithConfig([]*api.Mount, []*api.LinuxDevice, BlockConfig) []fusefs.BlockDevice {
 	return nil

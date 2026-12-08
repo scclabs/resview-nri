@@ -274,31 +274,6 @@ func ParseCPUStatCounters(raw []byte) CPUStatCounters {
 	return c
 }
 
-// ParseKeyValueInt64 parses whitespace-separated "key value" lines (cgroup v2
-// memory.stat / cpu.stat).
-func ParseKeyValueInt64(raw []byte) map[string]int64 {
-	out := make(map[string]int64, 32)
-	for len(raw) > 0 {
-		var line []byte
-		if nl := bytes.IndexByte(raw, '\n'); nl >= 0 {
-			line = raw[:nl]
-			raw = raw[nl+1:]
-		} else {
-			line = raw
-			raw = nil
-		}
-		k, rest := nextTokenBytes(line)
-		if len(k) == 0 {
-			continue
-		}
-		vTok, _ := nextTokenBytes(rest)
-		if v, ok := parseInt64Bytes(vTok); ok {
-			out[string(k)] = v
-		}
-	}
-	return out
-}
-
 // ParseLimitInt64 parses a single integer or "max" (returning 0 for unlimited).
 func ParseLimitInt64(raw []byte) int64 {
 	s := trimSpaceBytes(raw)
@@ -310,12 +285,6 @@ func ParseLimitInt64(raw []byte) int64 {
 		return 0
 	}
 	return v
-}
-
-// ParseCPUMax parses cgroup v2 cpu.max ("<quota> <period>") and returns the
-// rounded-up logical CPU count (capped at MaxVirtualCPUs), or 0 when unlimited ("max").
-func ParseCPUMax(raw []byte) int {
-	return ParseCPUMaxWithRounding(raw, CPURoundingCeil)
 }
 
 // ParseCPUMaxWithRounding parses cgroup v2 cpu.max ("<quota> <period>") using the
@@ -441,27 +410,6 @@ func ParseCPUSetCount(raw []byte) int {
 	return total
 }
 
-// ParseIOStat parses cgroup v2 io.stat into a map keyed by "major:minor".
-func ParseIOStat(raw []byte) map[string]IOStatEntry {
-	out := make(map[string]IOStatEntry, 8)
-	for len(raw) > 0 {
-		var line []byte
-		if nl := bytes.IndexByte(raw, '\n'); nl >= 0 {
-			line = raw[:nl]
-			raw = raw[nl+1:]
-		} else {
-			line = raw
-			raw = nil
-		}
-		devTok, rest := nextTokenBytes(line)
-		if len(devTok) == 0 || len(trimSpaceBytes(rest)) == 0 {
-			continue
-		}
-		out[string(devTok)] = parseIOStatFields(rest)
-	}
-	return out
-}
-
 func parseIOStatFields(rest []byte) IOStatEntry {
 	var e IOStatEntry
 	for len(rest) > 0 {
@@ -523,31 +471,6 @@ func ParseIOStatForDevices(raw []byte, devs []BlockDevice, out []IOStatEntry) {
 			}
 		}
 	}
-}
-
-// ParseHostDiskstats parses host /proc/diskstats timing fields keyed by "major:minor".
-func ParseHostDiskstats(raw []byte) map[string]HostDiskstat {
-	out := make(map[string]HostDiskstat, 16)
-	for len(raw) > 0 {
-		var line []byte
-		if nl := bytes.IndexByte(raw, '\n'); nl >= 0 {
-			line = raw[:nl]
-			raw = raw[nl+1:]
-		} else {
-			line = raw
-			raw = nil
-		}
-		maj, min, hs, ok := parseHostDiskstatLine(line)
-		if !ok {
-			continue
-		}
-		var keyBuf [24]byte
-		kb := strconv.AppendUint(keyBuf[:0], uint64(maj), 10)
-		kb = append(kb, ':')
-		kb = strconv.AppendUint(kb, uint64(min), 10)
-		out[string(kb)] = hs
-	}
-	return out
 }
 
 func parseHostDiskstatLine(line []byte) (maj, min uint32, hs HostDiskstat, ok bool) {
@@ -1021,69 +944,6 @@ func RenderMeminfoFromTemplate(tmpl *MeminfoTemplate, cgMemMax, cgMemCurrent int
 	return out
 }
 
-// RenderMeminfo synthesizes a container-scoped /proc/meminfo matching procps
-// `free`, `top`, `vmstat`, and psutil expectations using cgroup v2 counters.
-func RenderMeminfo(hostMeminfo []byte, cgMemMax, cgMemCurrent int64, cgStat map[string]int64, cgSwapMax, cgSwapCurrent int64) []byte {
-	c := MemStatCounters{
-		Anon:              cgStat["anon"],
-		File:              cgStat["file"],
-		Shmem:             cgStat["shmem"],
-		SlabReclaimable:   cgStat["slab_reclaimable"],
-		SlabUnreclaimable: cgStat["slab_unreclaimable"],
-		ActiveAnon:        cgStat["active_anon"],
-		InactiveAnon:      cgStat["inactive_anon"],
-		ActiveFile:        cgStat["active_file"],
-		InactiveFile:      cgStat["inactive_file"],
-		Unevictable:       cgStat["unevictable"],
-		FileDirty:         cgStat["file_dirty"],
-		FileWriteback:     cgStat["file_writeback"],
-		FileMapped:        cgStat["file_mapped"],
-		KernelStack:       cgStat["kernel_stack"],
-		PageTables:        cgStat["pagetables"],
-		Percpu:            cgStat["percpu"],
-		AnonTHP:           cgStat["anon_thp"],
-		ShmemTHP:          cgStat["shmem_thp"],
-		FileTHP:           cgStat["file_thp"],
-	}
-	hostMemTotalKB := parseMeminfoKB(hostMeminfo, "MemTotal")
-	ov, ok := computeMemOverrides(hostMemTotalKB, cgMemMax, cgMemCurrent, c, cgSwapMax, cgSwapCurrent)
-	if !ok {
-		return nil
-	}
-
-	out := make([]byte, 0, len(hostMeminfo)+128)
-	var seen [numMemOverrides]bool
-	rem := hostMeminfo
-	for len(rem) > 0 {
-		var line []byte
-		if nl := bytes.IndexByte(rem, '\n'); nl >= 0 {
-			line = rem[:nl]
-			rem = rem[nl+1:]
-		} else {
-			line = rem
-			rem = nil
-		}
-		if len(line) == 0 {
-			continue
-		}
-		if colon := bytes.IndexByte(line, ':'); colon > 0 {
-			if idx := matchMeminfoKey(line[:colon]); idx >= 0 {
-				seen[idx] = true
-				out = appendMeminfoOverride(out, idx, ov[idx])
-				continue
-			}
-		}
-		out = append(out, line...)
-		out = append(out, '\n')
-	}
-	for _, idx := range essentialMemOverrides {
-		if !seen[idx] {
-			out = appendMeminfoOverride(out, idx, ov[idx])
-		}
-	}
-	return out
-}
-
 func parseMeminfoKB(raw []byte, target string) int64 {
 	for len(raw) > 0 {
 		var line []byte
@@ -1120,24 +980,51 @@ func clampRange(v, lo, hi int64) int64 {
 	return v
 }
 
+// CPUInfoLayout describes a host-topology /proc/cpuinfo view: virtual CPU i
+// renders the host stanza of processor HostIDs[i] with remapped topology.
+type CPUInfoLayout struct {
+	HostIDs  []int
+	PhysID   []string
+	CoreID   []string
+	Siblings []int
+	Cores    []int
+}
+
 // RenderCPUInfo truncates host /proc/cpuinfo to numCPUs logical processors
 // numbered 0..(numCPUs-1) with coherent single-socket topology fields.
 func RenderCPUInfo(hostCPUInfo []byte, numCPUs int) []byte {
+	return renderCPUInfo(hostCPUInfo, numCPUs, nil)
+}
+
+// RenderCPUInfoHost renders /proc/cpuinfo for host-topology containers so
+// "physical id", "core id", "siblings", and "cpu cores" match the synthetic
+// /sys/devices/system/cpu topology (lscpu cross-checks both).
+func RenderCPUInfoHost(hostCPUInfo []byte, l *CPUInfoLayout) []byte {
+	if l == nil || len(l.HostIDs) == 0 || len(l.PhysID) != len(l.HostIDs) || len(l.CoreID) != len(l.HostIDs) ||
+		len(l.Siblings) != len(l.HostIDs) || len(l.Cores) != len(l.HostIDs) {
+		return nil
+	}
+	return renderCPUInfo(hostCPUInfo, len(l.HostIDs), l)
+}
+
+func renderCPUInfo(hostCPUInfo []byte, numCPUs int, layout *CPUInfoLayout) []byte {
 	if numCPUs < 1 {
 		return nil
 	}
 	if numCPUs > MaxVirtualCPUs {
 		numCPUs = MaxVirtualCPUs
 	}
-
-	// Scan only up to numCPUs stanzas to avoid parsing 64-256 stanzas when
-	// a container only has a handful of CPUs.
-	var stanzas [][2]int
-	if numCPUs <= 16 {
-		stanzas = make([][2]int, 0, numCPUs)
-	} else {
-		stanzas = make([][2]int, 0, 16)
+	need := numCPUs
+	if layout != nil {
+		for _, h := range layout.HostIDs[:numCPUs] {
+			need = max(need, h+1)
+		}
+		need = min(need, MaxVirtualCPUs)
 	}
+
+	// Scan only up to the needed stanzas to avoid parsing 64-256 stanzas when
+	// a container only has a handful of CPUs.
+	stanzas := make([][2]int, 0, min(need, 16))
 	stanzaStart := -1
 	hasProc := false
 	pos := 0
@@ -1157,7 +1044,7 @@ func RenderCPUInfo(hostCPUInfo []byte, numCPUs int) []byte {
 			if stanzaStart >= 0 {
 				if hasProc {
 					stanzas = append(stanzas, [2]int{stanzaStart, lineStart})
-					if len(stanzas) >= numCPUs {
+					if len(stanzas) >= need {
 						break
 					}
 				}
@@ -1175,7 +1062,7 @@ func RenderCPUInfo(hostCPUInfo []byte, numCPUs int) []byte {
 			}
 		}
 	}
-	if stanzaStart >= 0 && hasProc && len(stanzas) < numCPUs {
+	if stanzaStart >= 0 && hasProc && len(stanzas) < need {
 		stanzas = append(stanzas, [2]int{stanzaStart, len(hostCPUInfo)})
 	}
 	if len(stanzas) == 0 {
@@ -1185,9 +1072,13 @@ func RenderCPUInfo(hostCPUInfo []byte, numCPUs int) []byte {
 	tmpl := hostCPUInfo[stanzas[0][0]:stanzas[0][1]]
 	out := make([]byte, 0, numCPUs*(len(tmpl)+16))
 	for i := 0; i < numCPUs; i++ {
+		src := i
+		if layout != nil {
+			src = layout.HostIDs[i]
+		}
 		st := tmpl
-		if i < len(stanzas) {
-			st = hostCPUInfo[stanzas[i][0]:stanzas[i][1]]
+		if src >= 0 && src < len(stanzas) {
+			st = hostCPUInfo[stanzas[src][0]:stanzas[src][1]]
 		}
 		rem := st
 		for len(rem) > 0 {
@@ -1211,18 +1102,49 @@ func RenderCPUInfo(hostCPUInfo []byte, numCPUs int) []byte {
 			keyPart := line[:colon]
 			keyTrim := trimSpaceBytes(keyPart)
 			switch string(keyTrim) {
-			case "processor", "core id", "apicid", "initial apicid":
+			case "processor":
 				out = append(out, keyPart...)
 				out = append(out, ':', ' ')
 				out = strconv.AppendInt(out, int64(i), 10)
 				out = append(out, '\n')
-			case "physical id":
-				out = append(out, keyPart...)
-				out = append(out, ": 0\n"...)
-			case "siblings", "cpu cores":
+			case "core id":
 				out = append(out, keyPart...)
 				out = append(out, ':', ' ')
-				out = strconv.AppendInt(out, int64(numCPUs), 10)
+				if layout != nil {
+					out = append(out, layout.CoreID[i]...)
+				} else {
+					out = strconv.AppendInt(out, int64(i), 10)
+				}
+				out = append(out, '\n')
+			case "apicid", "initial apicid":
+				if layout != nil {
+					out = append(out, line...)
+				} else {
+					out = append(out, keyPart...)
+					out = append(out, ':', ' ')
+					out = strconv.AppendInt(out, int64(i), 10)
+				}
+				out = append(out, '\n')
+			case "physical id":
+				out = append(out, keyPart...)
+				out = append(out, ':', ' ')
+				if layout != nil {
+					out = append(out, layout.PhysID[i]...)
+				} else {
+					out = append(out, '0')
+				}
+				out = append(out, '\n')
+			case "siblings", "cpu cores":
+				v := numCPUs
+				if layout != nil {
+					v = layout.Siblings[i]
+					if string(keyTrim) == "cpu cores" {
+						v = layout.Cores[i]
+					}
+				}
+				out = append(out, keyPart...)
+				out = append(out, ':', ' ')
+				out = strconv.AppendInt(out, int64(v), 10)
 				out = append(out, '\n')
 			default:
 				out = append(out, line...)
@@ -1239,24 +1161,6 @@ type ProcCounts struct {
 	Processes    uint64
 	ProcsRunning uint64
 	ProcsBlocked uint64
-}
-
-// RenderStat synthesizes container-scoped /proc/stat with numCPUs rows whose
-// sum matches the aggregate `cpu` row, using cgroup v2 cpu.stat ticks (100Hz).
-func RenderStat(numCPUs int, cpuStat map[string]int64, uptimeSec float64, startUnix int64) []byte {
-	return RenderStatCounters(numCPUs, CPUStatCounters{
-		UserUsec:   cpuStat["user_usec"],
-		SystemUsec: cpuStat["system_usec"],
-	}, uptimeSec, startUnix)
-}
-
-// RenderStatCounters synthesizes container-scoped /proc/stat from CPUStatCounters.
-func RenderStatCounters(numCPUs int, c CPUStatCounters, uptimeSec float64, startUnix int64) []byte {
-	return RenderStatCountersWithProcs(numCPUs, c, uptimeSec, startUnix, ProcCounts{
-		Processes:    1,
-		ProcsRunning: 1,
-		ProcsBlocked: 0,
-	})
 }
 
 // RenderStatCountersWithProcs synthesizes container-scoped /proc/stat from
@@ -1409,30 +1313,6 @@ func RenderPressure(cgPressureRaw []byte, isCPU bool) []byte {
 	return []byte("some avg10=0.00 avg60=0.00 avg300=0.00 total=0\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n")
 }
 
-// RenderDiskstats synthesizes a container-scoped /proc/diskstats listing only
-// the block devices owned by the Pod, combining cgroup v2 io.stat counters
-// with optional exclusive-device timing metrics.
-func RenderDiskstats(devices []BlockDevice, ioStat map[string]IOStatEntry, hostDiskstats map[string]HostDiskstat) []byte {
-	out := make([]byte, 0, len(devices)*96)
-	for _, dev := range devices {
-		if !IsSafeDevName(dev.Name) {
-			continue
-		}
-		var keyBuf [24]byte
-		kb := strconv.AppendUint(keyBuf[:0], uint64(dev.Major), 10)
-		kb = append(kb, ':')
-		kb = strconv.AppendUint(kb, uint64(dev.Minor), 10)
-		st := ioStat[string(kb)]
-		var timing HostDiskstat
-		if dev.Exclusive && (st.RIos > 0 || st.WIos > 0) {
-			timing = hostDiskstats[string(kb)]
-		}
-		out = appendDiskstatsHeader(out, dev.Major, dev.Minor, dev.Name)
-		out = appendBlockStatValues(out, st, timing)
-	}
-	return out
-}
-
 // RenderDiskstatsDirect renders /proc/diskstats without intermediate map allocations.
 func RenderDiskstatsDirect(devices []BlockDevice, ioRaw, hostDiskstatsRaw []byte) []byte {
 	if len(devices) == 0 {
@@ -1475,21 +1355,6 @@ func RenderDiskstatsDirect(devices []BlockDevice, ioRaw, hostDiskstatsRaw []byte
 		out = appendBlockStatValues(out, ioEntries[i], timing)
 	}
 	return out
-}
-
-// RenderBlockStatLine formats the 17-field /sys/block/<dev>/stat line read by
-// modern sysstat `iostat` (>= 12.x) for a single Pod-owned block device.
-func RenderBlockStatLine(dev BlockDevice, ioStat map[string]IOStatEntry, hostDiskstats map[string]HostDiskstat) []byte {
-	var keyBuf [24]byte
-	kb := strconv.AppendUint(keyBuf[:0], uint64(dev.Major), 10)
-	kb = append(kb, ':')
-	kb = strconv.AppendUint(kb, uint64(dev.Minor), 10)
-	st := ioStat[string(kb)]
-	var timing HostDiskstat
-	if dev.Exclusive && (st.RIos > 0 || st.WIos > 0) {
-		timing = hostDiskstats[string(kb)]
-	}
-	return appendBlockStatValues(make([]byte, 0, 64), st, timing)
 }
 
 // RenderBlockStatLineDirect formats /sys/block/<dev>/stat without intermediate maps.

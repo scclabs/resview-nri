@@ -55,14 +55,6 @@ func defaultBlockDiscoveryDeps() blockDiscoveryDeps {
 	}
 }
 
-// DiscoverBlockDevices inspects container mounts (while rootdisk and docker-data
-// mounts are still attached in 05-resview-nri before 10-overlay-nri / 20-docker-nri
-// remove them) and resolves each real block-backed PVC mount to a clean virtual
-// whole-disk entry using DefaultBlockConfig.
-func DiscoverBlockDevices(mounts []*api.Mount) []fusefs.BlockDevice {
-	return DiscoverBlockDevicesWithConfig(mounts, nil, DefaultBlockConfig())
-}
-
 // DiscoverBlockDevicesWithConfig inspects container filesystem mounts and Raw
 // Block (volumeMode: Block) devices and resolves each block volume to a clean
 // virtual whole-disk entry ordered and filtered by cfg.
@@ -72,7 +64,7 @@ func DiscoverBlockDevicesWithConfig(mounts []*api.Mount, devices []*api.LinuxDev
 
 func discoverBlockDevicesWithDeps(mounts []*api.Mount, devices []*api.LinuxDevice, cfg BlockConfig, deps blockDiscoveryDeps) []fusefs.BlockDevice {
 	prefix := cfg.DiskNamePrefix
-	if prefix == "" || !fusefs.IsSafeDevName(prefix+"a") {
+	if !fusefs.IsSafeDiskPrefix(prefix) {
 		prefix = "vd"
 	}
 
@@ -121,8 +113,8 @@ func discoverBlockDevicesWithDeps(mounts []*api.Mount, devices []*api.LinuxDevic
 		if wholeMaj == 0 {
 			return
 		}
-		// Skip kubelet host-root-backed mounts unless explicitly allowlisted
-		// (e.g. DevBox rootdisk / docker-data local-path block volumes).
+		// Skip mounts backed by the host root disk (hostPath, emptyDir,
+		// local-path volumes) unless their destination is explicitly allowlisted.
 		isHostRoot := hostRootMajor > 0 && wholeMaj == hostRootMajor && wholeMin == hostRootMinor
 		if isHostRoot && !allowHostRoot[dest] {
 			return
@@ -193,8 +185,7 @@ func discoverBlockDevicesWithDeps(mounts []*api.Mount, devices []*api.LinuxDevic
 	out := make([]fusefs.BlockDevice, 0, len(cands))
 	for i, c := range cands {
 		out = append(out, fusefs.BlockDevice{
-			Name:         virtualDiskNameWithPrefix(prefix, i),
-			MountDest:    c.dest,
+			Name:         fusefs.VirtualDiskName(prefix, i),
 			Major:        c.major,
 			Minor:        c.minor,
 			Sectors:      c.sectors,
@@ -205,21 +196,16 @@ func discoverBlockDevicesWithDeps(mounts []*api.Mount, devices []*api.LinuxDevic
 	return out
 }
 
-func virtualDiskNameWithPrefix(prefix string, idx int) string {
-	if idx < 26 {
-		return fmt.Sprintf("%s%c", prefix, 'a'+idx)
-	}
-	return fmt.Sprintf("%s%d", prefix, idx)
-}
-
+// isIgnoredMountDest reports runtime-managed mount destinations that are never
+// container data volumes.
 func isIgnoredMountDest(dest string) bool {
 	switch dest {
 	case "/", "/dev", "/dev/shm", "/proc", "/sys",
 		"/etc/hosts", "/etc/hostname", "/etc/resolv.conf",
-		"/dev/termination-log", "/run/devbox", "/run/devbox-ssh", "/run/devbox-docker":
+		"/dev/termination-log":
 		return true
 	}
-	for _, pfx := range []string{"/proc/", "/sys/", "/dev/", "/var/run/secrets/"} {
+	for _, pfx := range []string{"/proc/", "/sys/", "/dev/", "/var/run/secrets/", "/run/secrets/"} {
 		if strings.HasPrefix(dest, pfx) {
 			return true
 		}

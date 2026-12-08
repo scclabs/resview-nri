@@ -18,11 +18,12 @@ package nri
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/containerd/nri/pkg/api"
@@ -30,556 +31,274 @@ import (
 	"github.com/scclabs/resview-nri/internal/fusefs"
 )
 
-func TestFormatCPUMaskAndSysCPU(t *testing.T) {
-	if got := FormatCPUMask(1); got != "00000001" {
-		t.Fatalf("FormatCPUMask(1) = %q", got)
-	}
-	if got := FormatCPUMask(8); got != "000000ff" {
-		t.Fatalf("FormatCPUMask(8) = %q", got)
-	}
-	if got := FormatCPUMask(33); got != "00000001,ffffffff" {
-		t.Fatalf("FormatCPUMask(33) = %q", got)
-	}
-	if got := FormatSingleCPUMask(3, 8); got != "00000008" {
-		t.Fatalf("FormatSingleCPUMask(3,8) = %q", got)
-	}
+const (
+	testPodUID  = "12345678-1234-1234-1234-123456789abc"
+	testPodUID2 = "abcdef01-1234-1234-1234-123456789abc"
+)
 
-	dir := t.TempDir()
-	hostCPU := filepath.Join(dir, "host-cpu")
-	regsDir := filepath.Join(hostCPU, "cpu0", "regs", "identification")
-	if err := os.MkdirAll(regsDir, 0o755); err != nil {
+func newTestPlugin(t testing.TB) (*Plugin, *fusefs.SlabReader) {
+	t.Helper()
+	root := t.TempDir()
+	p := &Plugin{
+		RuntimeRoot: root,
+		HookPath:    "/opt/resview-nri/bin/resview-nri",
+		Policy:      PolicyConfig{DefaultScope: fusefs.ViewScopeContainer},
+		Metrics:     &PluginMetrics{},
+	}
+	if _, err := p.slab(); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(regsDir, "midr_el1"), []byte("0x00000000410fd0c0\n"), 0o444); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(regsDir, "revidr_el1"), []byte("0x0000000000000000\n"), 0o444); err != nil {
-		t.Fatal(err)
-	}
+	r := fusefs.NewSlabReader(filepath.Join(root, fusefs.SlabFileName))
+	t.Cleanup(func() { r.Close(); p.Slab.Close() })
+	return p, r
+}
 
-	sysCPU := filepath.Join(dir, "sys-cpu")
-	if err := WriteSysCPU(sysCPU, hostCPU, 4); err != nil {
-		t.Fatalf("WriteSysCPU: %v", err)
+func enabledPod(uid string, ann map[string]string) *api.PodSandbox {
+	a := map[string]string{AnnotationEnable: "true"}
+	for k, v := range ann {
+		a[k] = v
 	}
-	online, err := os.ReadFile(filepath.Join(sysCPU, "online"))
-	if err != nil || strings.TrimSpace(string(online)) != "0-3" {
-		t.Fatalf("online = %q, err = %v", string(online), err)
-	}
-	if _, err := os.Stat(filepath.Join(sysCPU, "cpu3", "topology", "core_siblings_list")); err != nil {
-		t.Fatalf("missing cpu3 topology: %v", err)
-	}
-	midr, err := os.ReadFile(filepath.Join(sysCPU, "cpu2", "regs", "identification", "midr_el1"))
-	if err != nil || strings.TrimSpace(string(midr)) != "0x00000000410fd0c0" {
-		t.Fatalf("ARM64 midr_el1 mismatch: %q err=%v", string(midr), err)
-	}
-	// Shrink in place to 2 CPUs and assert cpu2/cpu3 are pruned.
-	if err := WriteSysCPU(sysCPU, hostCPU, 2); err != nil {
-		t.Fatalf("WriteSysCPU shrink: %v", err)
-	}
-	if _, err := os.Stat(filepath.Join(sysCPU, "cpu2")); !os.IsNotExist(err) {
-		t.Fatalf("expected cpu2 pruned after shrink, err=%v", err)
+	return &api.PodSandbox{Id: "sb-" + uid[:8], Uid: uid, Name: "pod", Namespace: "default", Annotations: a}
+}
+
+func cpuCtr(id, name string, quota int64, cpus string) *api.Container {
+	return &api.Container{
+		Id: id, Name: name, PodSandboxId: "sb",
+		Linux: &api.LinuxContainer{Resources: &api.LinuxResources{Cpu: &api.LinuxCPU{
+			Quota: api.Int64(quota), Period: api.UInt64(100000), Cpus: cpus,
+		}}},
 	}
 }
 
-func TestWriteSysTopologyHostAndFallback(t *testing.T) {
-	tmp := t.TempDir()
-	hostCPU := filepath.Join(tmp, "host-cpu")
-	hostNode := filepath.Join(tmp, "host-node")
-
-	// Build a 4-CPU, 2-NUMA-node, 2-socket, 2-way SMT fake host topology:
-	//   node0 (socket 0): cpu0 (core 0, sibs 0,1), cpu1 (core 0, sibs 0,1)
-	//   node1 (socket 1): cpu2 (core 0, sibs 2,3), cpu3 (core 0, sibs 2,3)
-	type cpuSpec struct {
-		id     int
-		pkg    string
-		core   string
-		thread string
-		coreS  string
-		cache3 string
-		midr   string
+func hookArgs(t *testing.T, adj *api.ContainerAdjustment) []string {
+	t.Helper()
+	if adj == nil || adj.GetHooks() == nil || len(adj.GetHooks().GetCreateContainer()) != 1 {
+		t.Fatalf("expected exactly one CreateContainer hook, got %+v", adj)
 	}
-	specs := []cpuSpec{
-		{id: 0, pkg: "0", core: "0", thread: "0-1", coreS: "0-1", cache3: "0-1", midr: "0x410fd0c0"},
-		{id: 1, pkg: "0", core: "0", thread: "0-1", coreS: "0-1", cache3: "0-1", midr: "0x410fd0c0"},
-		{id: 2, pkg: "1", core: "0", thread: "2-3", coreS: "2-3", cache3: "2-3", midr: "0x410fd0c1"},
-		{id: 3, pkg: "1", core: "0", thread: "2-3", coreS: "2-3", cache3: "2-3", midr: "0x410fd0c1"},
-	}
-	for _, sp := range specs {
-		cDir := filepath.Join(hostCPU, "cpu"+string(rune('0'+sp.id)))
-		for _, sub := range []string{"topology", "cache/index3", "cpufreq", "regs/identification"} {
-			if err := os.MkdirAll(filepath.Join(cDir, sub), 0o755); err != nil {
-				t.Fatal(err)
-			}
-		}
-		files := map[string]string{
-			"topology/physical_package_id": sp.pkg + "\n",
-			"topology/die_id":              "0\n",
-			"topology/core_id":             sp.core + "\n",
-			"topology/thread_siblings_list": sp.thread + "\n",
-			"topology/core_cpus_list":      sp.thread + "\n",
-			"topology/core_siblings_list":  sp.coreS + "\n",
-			"topology/package_cpus_list": sp.coreS + "\n",
-			"topology/die_cpus_list":     sp.coreS + "\n",
-			"cache/index3/level":           "3\n",
-			"cache/index3/size":            "32768K\n",
-			"cache/index3/shared_cpu_list": sp.cache3 + "\n",
-			"cpufreq/cpuinfo_max_freq":     "3200000\n",
-			"regs/identification/midr_el1": sp.midr + "\n",
-		}
-		for rel, content := range files {
-			if err := os.WriteFile(filepath.Join(cDir, rel), []byte(content), 0o444); err != nil {
-				t.Fatal(err)
-			}
-		}
-	}
-	if err := os.MkdirAll(filepath.Join(hostCPU, "vulnerabilities"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	_ = os.WriteFile(filepath.Join(hostCPU, "vulnerabilities", "meltdown"), []byte("Not affected\n"), 0o444)
-
-	for _, n := range []struct {
-		name string
-		list string
-		dist string
-	}{
-		{name: "node0", list: "0-1\n", dist: "10 21\n"},
-		{name: "node1", list: "2-3\n", dist: "21 10\n"},
-	} {
-		nDir := filepath.Join(hostNode, n.name)
-		if err := os.MkdirAll(nDir, 0o755); err != nil {
-			t.Fatal(err)
-		}
-		_ = os.WriteFile(filepath.Join(nDir, "cpulist"), []byte(n.list), 0o444)
-		_ = os.WriteFile(filepath.Join(nDir, "distance"), []byte(n.dist), 0o444)
-	}
-
-	// Pin container strictly to host CPUs [2, 3] (on host node1 / socket 1).
-	// Expect virtual CPUs 0..1 and active NUMA node1 renumbered to node0!
-	sysCPU := filepath.Join(tmp, "out-cpu")
-	sysNode := filepath.Join(tmp, "out-node")
-	if err := WriteSysTopologyHost(sysCPU, sysNode, hostCPU, hostNode, []int{3, 2, 2}); err != nil {
-		t.Fatalf("WriteSysTopologyHost: %v", err)
-	}
-
-	assertRead := func(p, want string) {
-		t.Helper()
-		raw, err := os.ReadFile(p)
-		if err != nil {
-			t.Fatalf("read %s: %v", p, err)
-		}
-		if strings.TrimSpace(string(raw)) != want {
-			t.Fatalf("%s = %q, want %q", p, strings.TrimSpace(string(raw)), want)
-		}
-	}
-
-	assertRead(filepath.Join(sysCPU, "online"), "0-1")
-	assertRead(filepath.Join(sysCPU, "cpu0", "topology", "physical_package_id"), "1")
-	assertRead(filepath.Join(sysCPU, "cpu0", "topology", "thread_siblings_list"), "0-1")
-	assertRead(filepath.Join(sysCPU, "cpu0", "topology", "thread_siblings"), "00000003")
-	assertRead(filepath.Join(sysCPU, "cpu0", "cache", "index3", "shared_cpu_list"), "0-1")
-	assertRead(filepath.Join(sysCPU, "cpu0", "regs", "identification", "midr_el1"), "0x410fd0c1")
-	assertRead(filepath.Join(sysNode, "online"), "0")
-	assertRead(filepath.Join(sysNode, "node0", "cpulist"), "0-1")
-	assertRead(filepath.Join(sysNode, "node0", "cpumap"), "00000003")
-	assertRead(filepath.Join(sysNode, "node0", "distance"), "10")
-	if _, err := os.Stat(filepath.Join(sysNode, "node1")); !os.IsNotExist(err) {
-		t.Fatalf("expected only node0 when container pinned to host node1, err=%v", err)
-	}
-
-	// Cross-NUMA pin [1, 2] -> 2 active nodes renumbered node0 (cpu 0) and node1 (cpu 1).
-	if err := WriteSysTopologyHost(sysCPU, sysNode, hostCPU, hostNode, []int{1, 2}); err != nil {
-		t.Fatalf("WriteSysTopologyHost cross-NUMA: %v", err)
-	}
-	assertRead(filepath.Join(sysCPU, "cpu0", "topology", "thread_siblings_list"), "0")
-	assertRead(filepath.Join(sysCPU, "cpu1", "topology", "thread_siblings_list"), "1")
-	assertRead(filepath.Join(sysNode, "online"), "0-1")
-	assertRead(filepath.Join(sysNode, "node0", "cpulist"), "0")
-	assertRead(filepath.Join(sysNode, "node0", "distance"), "10 21")
-	assertRead(filepath.Join(sysNode, "node1", "cpulist"), "1")
-	assertRead(filepath.Join(sysNode, "node1", "distance"), "21 10")
-
-	// Fallback when cpuIDs empty or host topology unavailable.
-	fbCPU := filepath.Join(tmp, "fb-cpu")
-	fbNode := filepath.Join(tmp, "fb-node")
-	if err := WriteSysTopologyHost(fbCPU, fbNode, filepath.Join(tmp, "missing"), filepath.Join(tmp, "missing"), []int{0, 1, 2}); err != nil {
-		t.Fatalf("WriteSysTopologyHost fallback: %v", err)
-	}
-	assertRead(filepath.Join(fbCPU, "online"), "0-2")
-	assertRead(filepath.Join(fbNode, "node0", "cpulist"), "0-2")
-
-	emptyCPU := filepath.Join(tmp, "empty-cpu")
-	emptyNode := filepath.Join(tmp, "empty-node")
-	if err := WriteSysTopologyHost(emptyCPU, emptyNode, hostCPU, hostNode, nil); err != nil {
-		t.Fatalf("WriteSysTopologyHost empty: %v", err)
-	}
-	assertRead(filepath.Join(emptyCPU, "online"), "0")
-	assertRead(filepath.Join(emptyNode, "node0", "cpulist"), "0")
-}
-
-func TestWriteSysCPUHostToVirtualReset(t *testing.T) {
-	tmp := t.TempDir()
-	hostCPU := filepath.Join(tmp, "host-cpu")
-	hostNode := filepath.Join(tmp, "host-node")
-
-	// cpu0: virtual template source; cpu5: socket 0 core_id=5; cpu6: socket 0 die_id=1 core_id=0.
-	for _, sp := range []struct {
-		name string
-		die  string
-		core string
-		list string
-	}{
-		{name: "cpu0", die: "0", core: "0", list: "0"},
-		{name: "cpu5", die: "0", core: "5", list: "5"},
-		{name: "cpu6", die: "1", core: "0", list: "6"},
-	} {
-		topo := filepath.Join(hostCPU, sp.name, "topology")
-		if err := os.MkdirAll(topo, 0o755); err != nil {
-			t.Fatal(err)
-		}
-		for k, v := range map[string]string{
-			"physical_package_id":  "0\n",
-			"die_id":               sp.die + "\n",
-			"core_id":              sp.core + "\n",
-			"thread_siblings_list": sp.list + "\n",
-			"core_cpus_list":       sp.list + "\n",
-			"core_siblings_list":   sp.list + "\n",
-			"package_cpus_list":    sp.list + "\n",
-			"die_cpus_list":        sp.list + "\n",
-		} {
-			if err := os.WriteFile(filepath.Join(topo, k), []byte(v), 0o444); err != nil {
-				t.Fatal(err)
-			}
-		}
-	}
-
-	assertTopo := func(dir, file, want string) {
-		t.Helper()
-		raw, err := os.ReadFile(filepath.Join(dir, "cpu0", "topology", file))
-		if err != nil {
-			t.Fatalf("read %s: %v", file, err)
-		}
-		if strings.TrimSpace(string(raw)) != want {
-			t.Fatalf("%s = %q, want %q", file, strings.TrimSpace(string(raw)), want)
-		}
-	}
-
-	// Single-CPU socket 0 core_id=5 in host mode, then switch back to virtual mode.
-	sysCPU := filepath.Join(tmp, "sys-cpu")
-	sysNode := filepath.Join(tmp, "sys-node")
-	if err := WriteSysTopologyHost(sysCPU, sysNode, hostCPU, hostNode, []int{5}); err != nil {
-		t.Fatalf("WriteSysTopologyHost(cpu5): %v", err)
-	}
-	assertTopo(sysCPU, "physical_package_id", "0")
-	assertTopo(sysCPU, "core_id", "5")
-	assertTopo(sysCPU, "thread_siblings_list", "0")
-
-	if err := WriteSysCPU(sysCPU, hostCPU, 1); err != nil {
-		t.Fatalf("WriteSysCPU reset from core_id=5: %v", err)
-	}
-	assertTopo(sysCPU, "core_id", "0")
-	assertTopo(sysCPU, "die_id", "0")
-
-	// Single-CPU socket 0 die_id=1 core_id=0 in host mode, then switch back to virtual mode.
-	if err := WriteSysTopologyHost(sysCPU, sysNode, hostCPU, hostNode, []int{6}); err != nil {
-		t.Fatalf("WriteSysTopologyHost(cpu6): %v", err)
-	}
-	assertTopo(sysCPU, "die_id", "1")
-	assertTopo(sysCPU, "core_id", "0")
-
-	if err := WriteSysCPU(sysCPU, hostCPU, 1); err != nil {
-		t.Fatalf("WriteSysCPU reset from die_id=1: %v", err)
-	}
-	assertTopo(sysCPU, "die_id", "0")
-	assertTopo(sysCPU, "core_id", "0")
+	return adj.GetHooks().GetCreateContainer()[0].GetArgs()
 }
 
 func TestPluginCreateUpdateAndRemove(t *testing.T) {
-	root := t.TempDir()
-	metrics := &PluginMetrics{}
-	p := &Plugin{
-		RuntimeRoot: root,
-		HostSysCPU:  filepath.Join(root, "none"),
-		HostSysNode: filepath.Join(root, "none-node"),
-		Metrics:     metrics,
-	}
+	p, r := newTestPlugin(t)
+	ctx := context.Background()
+	pod := enabledPod(testPodUID, map[string]string{
+		AnnotationMemOverride:                "6Gi",
+		AnnotationModulesPrefix + "app":      "-loadavg",
+		AnnotationTopologyModePrefix + "app": "host",
+	})
+	ctr := cpuCtr("ctr-app", "app", 250000, "2-5")
 
-	pod := &api.PodSandbox{
-		Id:        "sandbox-1",
-		Uid:       "12345678-1234-1234-1234-123456789abc",
-		Name:      "devbox",
-		Namespace: "default",
-		Annotations: map[string]string{
-			AnnotationEnablePrefix + "devbox":           "true",
-			AnnotationSingleProcessOOMPrefix + "devbox": "true",
-		},
-	}
-	ctr := &api.Container{
-		Id:   "ctr-1",
-		Name: "devbox",
-		Linux: &api.LinuxContainer{
-			Resources: &api.LinuxResources{
-				Cpu: &api.LinuxCPU{
-					Quota:  api.Int64(800000),
-					Period: api.UInt64(100000),
-				},
-			},
-		},
-	}
-
-	// Verify Configure subscribes to RemoveContainer too.
-	mask, err := p.Configure(context.Background(), "", "", "")
+	adj, _, err := p.CreateContainer(ctx, pod, ctr)
 	if err != nil {
-		t.Fatalf("Configure: %v", err)
+		t.Fatal(err)
 	}
-	wantMask, _ := api.ParseEventMask("CreateContainer,UpdateContainer,RemoveContainer,RemovePodSandbox")
-	if mask != wantMask {
-		t.Fatalf("Configure mask = %v, want %v", mask, wantMask)
+	args := hookArgs(t, adj)
+	wantMods := (fusefs.ModAll &^ fusefs.ModLoadAvg).Hex()
+	want := []string{p.HookPath, "--oci-hook", "--runtime-root=" + p.RuntimeRoot, "--container-key=" + fusefs.ContainerKey("ctr-app"), "--modules=" + wantMods}
+	if !slices.Equal(args, want) {
+		t.Fatalf("hook args = %v, want %v", args, want)
+	}
+	sr, ok := r.LookupContainer("ctr-app")
+	if !ok {
+		t.Fatal("container not registered")
+	}
+	rec := sr.Rec
+	if rec.PodUID != testPodUID || rec.CPULimit != 3 || rec.MemOverrideBytes != 6<<30 ||
+		rec.TopologyMode != fusefs.TopologyHost || !slices.Equal(rec.CPUSet, []int{2, 3, 4}) ||
+		rec.Modules.Has(fusefs.ModLoadAvg) || rec.Scope != fusefs.ViewScopeContainer || rec.StartTimeNS == 0 || rec.DiskPrefix != "vd" {
+		t.Fatalf("unexpected record: %+v", rec)
+	}
+	gen, slot := sr.Gen, sr.Slot
+
+	// In-place resize keeps the slot and generation (mounted FUSE node IDs stay valid).
+	upd := &api.LinuxResources{Cpu: &api.LinuxCPU{Quota: api.Int64(100000), Period: api.UInt64(100000), Cpus: "2"}}
+	if _, err := p.UpdateContainer(ctx, pod, ctr, upd); err != nil {
+		t.Fatal(err)
+	}
+	sr2, _ := r.LookupContainer("ctr-app")
+	if sr2.Slot != slot || sr2.Gen != gen || sr2.Rec.CPULimit != 1 || !slices.Equal(sr2.Rec.CPUSet, []int{2}) || sr2.Rec.StartTimeNS != rec.StartTimeNS {
+		t.Fatalf("after update: %+v", sr2)
 	}
 
-	// Unmatched container is bypassed cleanly.
-	adjSkip, _, err := p.CreateContainer(context.Background(), pod, &api.Container{Name: "other"})
-	if err != nil || adjSkip != nil {
-		t.Fatalf("expected nil adjustment for non-opted container, got (%v, %v)", adjSkip, err)
+	// Clearing the limit falls back to "unknown" (FUSE derives it from the cgroup).
+	if _, err := p.UpdateContainer(ctx, pod, ctr, &api.LinuxResources{Cpu: &api.LinuxCPU{}}); err != nil {
+		t.Fatal(err)
+	}
+	if sr3, _ := r.LookupContainer("ctr-app"); sr3.Rec.CPULimit != 0 {
+		t.Fatalf("cleared limit = %d, want 0", sr3.Rec.CPULimit)
 	}
 
-	adj, _, err := p.CreateContainer(context.Background(), pod, ctr)
-	if err != nil || adj == nil {
-		t.Fatalf("CreateContainer failed: adj=%v err=%v", adj, err)
+	// Update for an unknown container is a no-op.
+	if _, err := p.UpdateContainer(ctx, pod, cpuCtr("ctr-unknown", "x", 100000, ""), upd); err != nil {
+		t.Fatal(err)
 	}
-	if adj.Hooks == nil || len(adj.Hooks.CreateContainer) != 1 {
-		t.Fatalf("expected 1 OCI CreateContainer hook, got %+v", adj.Hooks)
-	}
-	if got := adj.GetLinux().GetResources().GetUnified()["memory.oom.group"]; got != "0" {
-		t.Fatalf("expected memory.oom.group=0 when single-process-oom is enabled, got %q", got)
-	}
-	cKey := containerKey(ctr)
-	hook := adj.Hooks.CreateContainer[0]
-	if !strings.HasSuffix(hook.Path, "resview-nri") || len(hook.Args) < 5 || hook.Args[1] != "--oci-hook" ||
-		!slices.Contains(hook.Args, "--pod-key="+podKey(pod)) ||
-		!slices.Contains(hook.Args, "--container-key="+cKey) {
-		t.Fatalf("unexpected OCI hook: %+v", hook)
+	if _, ok := r.LookupContainer("ctr-unknown"); ok {
+		t.Fatal("UpdateContainer must not register unknown containers")
 	}
 
-	// Verify per-container view dir + hook.json + state file persisted.
-	viewDir := filepath.Join(root, "pods", podKey(pod), cKey)
-	if _, err := os.Stat(filepath.Join(viewDir, "hook.json")); err != nil {
-		t.Fatalf("missing hook.json: %v", err)
+	if err := p.RemoveContainer(ctx, pod, ctr); err != nil {
+		t.Fatal(err)
 	}
-	store := fusefs.NewStateStore(filepath.Join(root, "state"))
-	st, ok := store.Lookup(pod.Uid)
-	if !ok || st.CPULimit != 8 || st.Containers["ctr-1"].CPULimit != 8 || st.Containers["ctr-1"].ContainerKey != cKey {
-		t.Fatalf("persisted state mismatch: %+v, ok=%v", st, ok)
+	if _, ok := r.LookupContainer("ctr-app"); ok {
+		t.Fatal("container still registered after RemoveContainer")
 	}
-
-	// In-place resize update.
-	if _, err := p.UpdateContainer(context.Background(), pod, ctr, &api.LinuxResources{
-		Cpu: &api.LinuxCPU{Quota: api.Int64(400000), Period: api.UInt64(100000)},
-	}); err != nil {
-		t.Fatalf("UpdateContainer: %v", err)
-	}
-	online, err := os.ReadFile(filepath.Join(viewDir, "sys-cpu", "online"))
-	if err != nil || strings.TrimSpace(string(online)) != "0-3" {
-		t.Fatalf("expected updated online 0-3, got %q err=%v", string(online), err)
-	}
-
-	// CPU limit removal (Quota=-1) updates static view & state to host CPU count.
-	if _, err := p.UpdateContainer(context.Background(), pod, ctr, &api.LinuxResources{
-		Cpu: &api.LinuxCPU{Quota: api.Int64(-1), Period: api.UInt64(100000)},
-	}); err != nil {
-		t.Fatalf("UpdateContainer remove limit: %v", err)
-	}
-	wantHostCPUs := min(runtime.NumCPU(), fusefs.MaxVirtualCPUs)
-	online, err = os.ReadFile(filepath.Join(viewDir, "sys-cpu", "online"))
-	if err != nil || strings.TrimSpace(string(online)) != FormatCPURange(wantHostCPUs) {
-		t.Fatalf("expected host CPU range %q after limit removal, got %q err=%v", FormatCPURange(wantHostCPUs), string(online), err)
-	}
-	if cs, ok := store.LookupContainer(pod.Uid, "ctr-1"); !ok || cs.CPULimit != wantHostCPUs {
-		t.Fatalf("expected updated ContainerState CPULimit=%d, got %+v ok=%v", wantHostCPUs, cs, ok)
-	}
-
-	// RemovePodSandbox cleans up directories and state.
-	if err := p.RemovePodSandbox(context.Background(), pod); err != nil {
-		t.Fatalf("RemovePodSandbox: %v", err)
-	}
-	if _, ok := store.Lookup(pod.Uid); ok {
-		t.Fatalf("expected state deleted after RemovePodSandbox")
-	}
-	if metrics.CreateContainer.Load() != 2 || metrics.UpdateContainer.Load() != 2 || metrics.RemovePod.Load() != 1 || metrics.Errors.Load() != 0 {
-		t.Fatalf("unexpected PluginMetrics: create=%d update=%d removePod=%d errs=%d",
-			metrics.CreateContainer.Load(), metrics.UpdateContainer.Load(), metrics.RemovePod.Load(), metrics.Errors.Load())
+	if p.Metrics.CreateContainer.Load() != 1 || p.Metrics.UpdateContainer.Load() != 3 || p.Metrics.RemoveContainer.Load() != 1 {
+		t.Fatalf("metrics: %+v", p.Metrics)
 	}
 }
 
-func TestPluginMultiContainerIsolationAndRemoveContainer(t *testing.T) {
-	root := t.TempDir()
-	metrics := &PluginMetrics{}
-	p := &Plugin{
-		RuntimeRoot: root,
-		HostSysCPU:  filepath.Join(root, "none"),
-		HostSysNode: filepath.Join(root, "none-node"),
-		Metrics:     metrics,
+func TestPluginDisabledAndSingleProcessOOM(t *testing.T) {
+	p, r := newTestPlugin(t)
+	ctx := context.Background()
+	plain := &api.PodSandbox{Uid: testPodUID, Namespace: "default"}
+	if adj, _, err := p.CreateContainer(ctx, plain, cpuCtr("c1", "app", 100000, "")); err != nil || adj != nil {
+		t.Fatalf("disabled pod: adj=%v err=%v", adj, err)
 	}
+	oomOnly := &api.PodSandbox{Uid: testPodUID, Annotations: map[string]string{AnnotationSingleProcessOOM: "true"}}
+	adj, _, err := p.CreateContainer(ctx, oomOnly, cpuCtr("c2", "app", 100000, ""))
+	if err != nil || adj == nil || adj.GetLinux().GetResources().GetUnified()["memory.oom.group"] != "0" || adj.GetHooks() != nil {
+		t.Fatalf("single-process OOM adj=%+v err=%v", adj, err)
+	}
+	if r.Count() != 0 {
+		t.Fatalf("no container should be registered, got %d", r.Count())
+	}
+}
 
-	pod := &api.PodSandbox{
-		Id:        "sandbox-mc",
-		Uid:       "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
-		Name:      "multi",
-		Namespace: "default",
-		Annotations: map[string]string{
-			AnnotationEnable:                           "true",
-			AnnotationScopePrefix + "app":              "container",
-			AnnotationScopePrefix + "sidecar":          "pod",
-			AnnotationCPUOverridePrefix + "app":        "5",
-			AnnotationMemOverridePrefix + "app":        "2Gi",
-			AnnotationCPURoundingPrefix + "sidecar":    "floor",
-			AnnotationModulesPrefix + "sidecar":        "-loadavg,-swaps",
-		},
+func TestPluginMultiContainerIsolationAndRemovePod(t *testing.T) {
+	p, r := newTestPlugin(t)
+	ctx := context.Background()
+	pod := enabledPod(testPodUID, map[string]string{
+		AnnotationCPUOverridePrefix + "main": "8",
+		AnnotationScopePrefix + "side":       "pod",
+	})
+	other := enabledPod(testPodUID2, nil)
+	for _, c := range []struct {
+		pod *api.PodSandbox
+		ctr *api.Container
+	}{
+		{pod, cpuCtr("ctr-main", "main", 200000, "")},
+		{pod, cpuCtr("ctr-side", "side", 50000, "")},
+		{other, cpuCtr("ctr-other", "main", 100000, "")},
+	} {
+		if _, _, err := p.CreateContainer(ctx, c.pod, c.ctr); err != nil {
+			t.Fatal(err)
+		}
 	}
-	ctrApp := &api.Container{
-		Id:   "cid-app",
-		Name: "app",
-		Linux: &api.LinuxContainer{
-			Resources: &api.LinuxResources{
-				Cpu: &api.LinuxCPU{Quota: api.Int64(200000), Period: api.UInt64(100000)},
-			},
-		},
+	main, _ := r.LookupContainer("ctr-main")
+	side, _ := r.LookupContainer("ctr-side")
+	if main.Rec.CPUOverride != 8 || main.Rec.VirtualCPUs() != 8 || main.Rec.Scope != fusefs.ViewScopeContainer {
+		t.Fatalf("main: %+v", main.Rec)
 	}
-	ctrSidecar := &api.Container{
-		Id:   "cid-sidecar",
-		Name: "sidecar",
-		Linux: &api.LinuxContainer{
-			Resources: &api.LinuxResources{
-				Cpu: &api.LinuxCPU{Quota: api.Int64(250000), Period: api.UInt64(100000)},
-			},
-		},
+	if side.Rec.CPUOverride != 0 || side.Rec.CPULimit != 1 || side.Rec.Scope != fusefs.ViewScopePod {
+		t.Fatalf("side must not inherit main's override: %+v", side.Rec)
 	}
-
-	if _, _, err := p.CreateContainer(context.Background(), pod, ctrApp); err != nil {
-		t.Fatalf("CreateContainer app: %v", err)
+	if err := p.RemovePodSandbox(ctx, pod); err != nil {
+		t.Fatal(err)
 	}
-	if _, _, err := p.CreateContainer(context.Background(), pod, ctrSidecar); err != nil {
-		t.Fatalf("CreateContainer sidecar: %v", err)
+	if _, ok := r.LookupPod(testPodUID); ok {
+		t.Fatal("pod containers still registered")
 	}
-
-	appView := filepath.Join(root, "pods", podKey(pod), containerKey(ctrApp))
-	sideView := filepath.Join(root, "pods", podKey(pod), containerKey(ctrSidecar))
-
-	appOnline, _ := os.ReadFile(filepath.Join(appView, "sys-cpu", "online"))
-	sideOnline, _ := os.ReadFile(filepath.Join(sideView, "sys-cpu", "online"))
-	if strings.TrimSpace(string(appOnline)) != "0-4" {
-		t.Fatalf("app sys-cpu online = %q, want 0-4 (cpu-override=5)", string(appOnline))
-	}
-	if strings.TrimSpace(string(sideOnline)) != "0-1" {
-		t.Fatalf("sidecar sys-cpu online = %q, want 0-1 (floor rounding 250m->2)", string(sideOnline))
-	}
-
-	store := fusefs.NewStateStore(filepath.Join(root, "state"))
-	csApp, ok1 := store.LookupContainer(pod.Uid, "cid-app")
-	csSide, ok2 := store.LookupContainer(pod.Uid, "cid-sidecar")
-	if !ok1 || csApp.Scope != fusefs.ViewScopeContainer || csApp.CPUOverride != 5 || csApp.MemOverrideBytes != 2<<30 {
-		t.Fatalf("unexpected app ContainerState: %+v ok=%v", csApp, ok1)
-	}
-	if !ok2 || csSide.Scope != fusefs.ViewScopePod || csSide.CPULimit != 2 || csSide.CPURounding != fusefs.CPURoundingFloor {
-		t.Fatalf("unexpected sidecar ContainerState: %+v ok=%v", csSide, ok2)
-	}
-
-	// Updating sidecar must not modify app's sys-cpu or ContainerState.
-	if _, err := p.UpdateContainer(context.Background(), pod, ctrSidecar, &api.LinuxResources{
-		Cpu: &api.LinuxCPU{Quota: api.Int64(390000), Period: api.UInt64(100000)},
-	}); err != nil {
-		t.Fatalf("UpdateContainer sidecar: %v", err)
-	}
-	sideOnline, _ = os.ReadFile(filepath.Join(sideView, "sys-cpu", "online"))
-	appOnline, _ = os.ReadFile(filepath.Join(appView, "sys-cpu", "online"))
-	if strings.TrimSpace(string(sideOnline)) != "0-2" || strings.TrimSpace(string(appOnline)) != "0-4" {
-		t.Fatalf("isolation failure after update: app=%q side=%q", string(appOnline), string(sideOnline))
-	}
-
-	// CPUOverride prevents CPU limit removal from clobbering app's override.
-	if _, err := p.UpdateContainer(context.Background(), pod, ctrApp, &api.LinuxResources{
-		Cpu: &api.LinuxCPU{Quota: api.Int64(-1), Period: api.UInt64(100000)},
-	}); err != nil {
-		t.Fatalf("UpdateContainer app limit removal: %v", err)
-	}
-	appOnline, _ = os.ReadFile(filepath.Join(appView, "sys-cpu", "online"))
-	if strings.TrimSpace(string(appOnline)) != "0-4" {
-		t.Fatalf("expected CPUOverride=5 preserved on limit removal, got %q", string(appOnline))
-	}
-
-	// RemoveContainer on app removes only app's view dir and state, preserving sidecar and promoting fallback.
-	if err := p.RemoveContainer(context.Background(), pod, ctrApp); err != nil {
-		t.Fatalf("RemoveContainer app: %v", err)
-	}
-	if _, err := os.Stat(appView); !os.IsNotExist(err) {
-		t.Fatalf("expected app view dir removed, err=%v", err)
-	}
-	if _, err := os.Stat(sideView); err != nil {
-		t.Fatalf("expected sidecar view dir preserved, err=%v", err)
-	}
-	st, ok := store.Lookup(pod.Uid)
-	if !ok || len(st.Containers) != 1 || st.Containers["cid-sidecar"].CPULimit != 3 || st.ContainerID != "cid-sidecar" {
-		t.Fatalf("expected sidecar preserved & promoted after RemoveContainer(app): %+v ok=%v", st, ok)
-	}
-	if metrics.RemoveContainer.Load() != 1 {
-		t.Fatalf("expected RemoveContainer metric 1, got %d", metrics.RemoveContainer.Load())
+	if _, ok := r.LookupContainer("ctr-other"); !ok || r.Count() != 1 {
+		t.Fatal("other pod's container must survive")
 	}
 }
 
 func TestPluginSynchronize(t *testing.T) {
-	root := t.TempDir()
-	p := &Plugin{RuntimeRoot: root, HostSysCPU: filepath.Join(root, "none")}
-
-	livePod := &api.PodSandbox{
-		Id:          "sb-live",
-		Uid:         "11111111-1111-1111-1111-111111111111",
-		Name:        "live",
-		Namespace:   "default",
-		Annotations: map[string]string{AnnotationEnable: "true"},
+	p, r := newTestPlugin(t)
+	ctx := context.Background()
+	pod := enabledPod(testPodUID, nil)
+	pod.Id = "sb-live"
+	if _, _, err := p.CreateContainer(ctx, pod, cpuCtr("ctr-live", "app", 100000, "")); err != nil {
+		t.Fatal(err)
 	}
-	deadPod := &api.PodSandbox{
-		Id:          "sb-dead",
-		Uid:         "22222222-2222-2222-2222-222222222222",
-		Name:        "dead",
-		Namespace:   "default",
-		Annotations: map[string]string{AnnotationEnable: "true"},
+	if _, _, err := p.CreateContainer(ctx, pod, cpuCtr("ctr-dead", "old", 100000, "")); err != nil {
+		t.Fatal(err)
 	}
-	liveCtr := &api.Container{Id: "cid-live", Name: "app", PodSandboxId: "sb-live"}
-	staleCtr := &api.Container{Id: "cid-stale", Name: "old", PodSandboxId: "sb-live"}
-	deadPodCtr := &api.Container{Id: "cid-dead", Name: "app", PodSandboxId: "sb-dead"}
 
-	for _, pair := range []struct {
-		pod *api.PodSandbox
-		ctr *api.Container
-	}{
-		{livePod, liveCtr},
-		{livePod, staleCtr},
-		{deadPod, deadPodCtr},
-	} {
-		if _, _, err := p.CreateContainer(context.Background(), pair.pod, pair.ctr); err != nil {
-			t.Fatalf("CreateContainer: %v", err)
+	// Legacy v0.2 runtime layout.
+	root := p.RuntimeRoot
+	livePodDir := filepath.Join(root, "pods", podKey(pod))
+	liveCtrDir := filepath.Join(livePodDir, fusefs.ContainerKey("ctr-live"))
+	deadCtrDir := filepath.Join(livePodDir, fusefs.ContainerKey("ctr-gone"))
+	deadPodDir := filepath.Join(root, "pods", podKeyFromRaw("dead-pod"))
+	for _, d := range []string{liveCtrDir, deadCtrDir, deadPodDir, filepath.Join(root, "state")} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
 		}
 	}
 
-	if _, err := p.Synchronize(context.Background(), []*api.PodSandbox{livePod}, []*api.Container{liveCtr}); err != nil {
-		t.Fatalf("Synchronize: %v", err)
-	}
+	live := cpuCtr("ctr-live", "app", 100000, "")
+	live.PodSandboxId = "sb-live"
+	// A v0.2-era container that is live but unregistered must be adopted.
+	legacy := cpuCtr("ctr-legacy", "legacy", 300000, "")
+	legacy.PodSandboxId = "sb-live"
+	legacy.CreatedAt = 1_700_000_000_000_000_000
+	// A container of a non-opted-in pod must not be adopted.
+	plainPod := &api.PodSandbox{Id: "sb-plain", Uid: testPodUID2, Namespace: "default"}
+	plain := cpuCtr("ctr-plain", "app", 100000, "")
+	plain.PodSandboxId = "sb-plain"
 
-	if _, err := os.Stat(filepath.Join(root, "pods", podKey(deadPod))); !os.IsNotExist(err) {
-		t.Fatalf("expected dead pod dir removed, err=%v", err)
+	if _, err := p.Synchronize(ctx, []*api.PodSandbox{pod, plainPod}, []*api.Container{live, legacy, plain}); err != nil {
+		t.Fatal(err)
 	}
-	if _, err := os.Stat(filepath.Join(root, "state", deadPod.Uid+".json")); !os.IsNotExist(err) {
-		t.Fatalf("expected dead pod state removed, err=%v", err)
+	if _, ok := r.LookupContainer("ctr-dead"); ok {
+		t.Fatal("dead container not pruned")
 	}
-	if _, err := os.Stat(filepath.Join(root, "pods", podKey(livePod), containerKey(staleCtr))); !os.IsNotExist(err) {
-		t.Fatalf("expected stale ctr subdir removed, err=%v", err)
+	if _, ok := r.LookupContainer("ctr-live"); !ok {
+		t.Fatal("live container pruned")
 	}
-	if _, err := os.Stat(filepath.Join(root, "pods", podKey(livePod), containerKey(liveCtr))); err != nil {
-		t.Fatalf("expected live ctr subdir kept, err=%v", err)
+	sr, ok := r.LookupContainer("ctr-legacy")
+	if !ok || sr.Rec.CPULimit != 3 || sr.Rec.StartTimeNS != legacy.CreatedAt {
+		t.Fatalf("legacy container not adopted: %+v %v", sr, ok)
 	}
-	store := fusefs.NewStateStore(filepath.Join(root, "state"))
-	st, ok := store.Lookup(livePod.Uid)
-	if !ok || len(st.Containers) != 1 || st.Containers["cid-live"].ContainerID != "cid-live" {
-		t.Fatalf("expected live PodState reconciled to only cid-live, got %+v ok=%v", st, ok)
+	if _, ok := r.LookupContainer("ctr-plain"); ok {
+		t.Fatal("non-opted-in container adopted")
+	}
+	for _, gone := range []string{deadCtrDir, deadPodDir, filepath.Join(root, "state")} {
+		if _, err := os.Stat(gone); !os.IsNotExist(err) {
+			t.Fatalf("%s not pruned", gone)
+		}
+	}
+	if _, err := os.Stat(liveCtrDir); err != nil {
+		t.Fatalf("live legacy view removed: %v", err)
+	}
+}
+
+func TestPluginBlockConfigPrefix(t *testing.T) {
+	p := &Plugin{BlockCfg: BlockConfig{DiskNamePrefix: "../x"}}
+	if got := p.blockConfig().DiskNamePrefix; got != "vd" {
+		t.Fatalf("unsafe prefix not replaced: %q", got)
+	}
+	p.BlockCfg.DiskNamePrefix = "xvd"
+	if got := p.blockConfig().DiskNamePrefix; got != "xvd" {
+		t.Fatalf("prefix = %q", got)
+	}
+}
+
+func TestPluginConcurrentLifecycle(t *testing.T) {
+	p, r := newTestPlugin(t)
+	ctx := context.Background()
+	var wg sync.WaitGroup
+	for i := range 32 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			uid := strings.Replace(testPodUID, "12345678", strings.Repeat(string(rune('a'+i%6)), 8), 1)
+			pod := enabledPod(uid, nil)
+			id := fmt.Sprintf("ctr-%s-%d", uid[:8], i)
+			for range 20 {
+				if _, _, err := p.CreateContainer(ctx, pod, cpuCtr(id, "app", 100000, "")); err != nil {
+					t.Error(err)
+					return
+				}
+				_, _ = p.UpdateContainer(ctx, pod, cpuCtr(id, "app", 200000, ""), nil)
+				_ = p.RemoveContainer(ctx, pod, cpuCtr(id, "app", 0, ""))
+			}
+		}()
+	}
+	wg.Wait()
+	if r.Count() != 0 || p.Slab.Len() != 0 {
+		t.Fatalf("leaked records: reader=%d writer=%d", r.Count(), p.Slab.Len())
 	}
 }
 
@@ -587,16 +306,16 @@ func TestPluginPolicyPrecedence(t *testing.T) {
 	p := &Plugin{
 		Policy: PolicyConfig{
 			DefaultEnabled:    true,
-			IncludeNamespaces: []string{"workloads", "devbox"},
-			ExcludeNamespaces: []string{"kube-system", "devbox-ignored"},
-			PodLabelSelector:  map[string]string{"app": "devbox", "tier": "compute"},
+			IncludeNamespaces: []string{"workloads", "web"},
+			ExcludeNamespaces: []string{"kube-system", "ignored"},
+			PodLabelSelector:  map[string]string{"app": "web", "tier": "compute"},
 		},
 	}
 
 	ctr := &api.Container{Name: "main"}
 	matchingPod := &api.PodSandbox{
 		Namespace: "workloads",
-		Labels:    map[string]string{"app": "devbox", "tier": "compute", "extra": "ok"},
+		Labels:    map[string]string{"app": "web", "tier": "compute", "extra": "ok"},
 	}
 	if !p.isEnabled(matchingPod, ctr) {
 		t.Fatalf("expected policy match to enable container")
@@ -607,7 +326,7 @@ func TestPluginPolicyPrecedence(t *testing.T) {
 		t.Fatalf("expected namespace not in IncludeNamespaces to be disabled")
 	}
 	// Label selector miss.
-	if p.isEnabled(&api.PodSandbox{Namespace: "workloads", Labels: map[string]string{"app": "devbox"}}, ctr) {
+	if p.isEnabled(&api.PodSandbox{Namespace: "workloads", Labels: map[string]string{"app": "web"}}, ctr) {
 		t.Fatalf("expected missing label key to be disabled")
 	}
 	// Pod enable="false" overrides Policy.DefaultEnabled.
@@ -646,44 +365,23 @@ func TestPluginPolicyPrecedence(t *testing.T) {
 }
 
 func TestPluginModulesResolution(t *testing.T) {
-	p := &Plugin{
-		Policy: PolicyConfig{
-			DisableLoadAvg:  true,
-			DisabledModules: []string{"swaps"},
-		},
-	}
+	p := &Plugin{Policy: PolicyConfig{DisabledModules: []string{"swaps", "loadavg", "bogus"}}}
 	ctr := &api.Container{Name: "app"}
 
-	// Global disables applied when no modules annotation is present.
-	modsDefault := p.resolveModules(&api.PodSandbox{}, ctr)
-	if modsDefault["loadavg"] || modsDefault["swaps"] || !modsDefault["meminfo"] || !modsDefault["sys-cpu"] {
-		t.Fatalf("unexpected default modules with global disables: %+v", modsDefault)
+	def := p.resolveModules(&api.PodSandbox{}, ctr)
+	if def.Has(fusefs.ModLoadAvg) || def.Has(fusefs.ModSwaps) || !def.Has(fusefs.ModMeminfo|fusefs.ModSysCPU) {
+		t.Fatalf("defaults with global disables: %s", def)
 	}
-
-	// Toggle mode (-mod/+mod): toggles from policy defaults.
-	podToggle := &api.PodSandbox{
-		Annotations: map[string]string{
-			AnnotationModules:                "-pressure",
-			AnnotationModulesPrefix + "app": "+swaps,-partitions",
-		},
+	toggle := p.resolveModules(&api.PodSandbox{Annotations: map[string]string{
+		AnnotationModules:               "-pressure",
+		AnnotationModulesPrefix + "app": "+swaps,-partitions",
+	}}, ctr)
+	if !toggle.Has(fusefs.ModSwaps) || toggle.Has(fusefs.ModPartitions) || toggle.Has(fusefs.ModLoadAvg) || !toggle.Has(fusefs.ModPressure) {
+		t.Fatalf("toggle (container annotation wins): %s", toggle)
 	}
-	modsToggle := p.resolveModules(podToggle, ctr)
-	if !modsToggle["swaps"] || modsToggle["partitions"] || modsToggle["loadavg"] || !modsToggle["pressure"] {
-		t.Fatalf("unexpected toggle modules (container should override pod): %+v", modsToggle)
-	}
-
-	// Explicit allowlist mode.
-	podAllow := &api.PodSandbox{
-		Annotations: map[string]string{
-			AnnotationModules: "meminfo, cpuinfo, sys-cpu",
-		},
-	}
-	modsAllow := p.resolveModules(podAllow, ctr)
-	for _, m := range allModules {
-		want := m == "meminfo" || m == "cpuinfo" || m == "sys-cpu"
-		if modsAllow[m] != want {
-			t.Fatalf("allowlist module %s = %v, want %v", m, modsAllow[m], want)
-		}
+	allow := p.resolveModules(&api.PodSandbox{Annotations: map[string]string{AnnotationModules: "meminfo, cpuinfo, sys-cpu"}}, ctr)
+	if allow != fusefs.ModMeminfo|fusefs.ModCPUInfo|fusefs.ModSysCPU {
+		t.Fatalf("allowlist: %s", allow)
 	}
 }
 
@@ -787,25 +485,5 @@ func TestCPURoundingAndFallbackRequests(t *testing.T) {
 	}
 	if got := cpuLimitFromLinuxResourcesOpts(resBoth, fusefs.CPURoundingCeil, true); got != 2 {
 		t.Fatalf("quota 4 + cpuset 2 = %d, want 2", got)
-	}
-}
-
-func TestHookManifestRoundTrip(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "hook.json")
-	in := HookManifest{Modules: map[string]bool{"meminfo": true, "loadavg": false}}
-	if err := WriteHookManifest(path, in); err != nil {
-		t.Fatalf("WriteHookManifest: %v", err)
-	}
-	out, ok := ReadHookManifest(path)
-	if !ok || !out.Modules["meminfo"] || out.Modules["loadavg"] {
-		t.Fatalf("ReadHookManifest mismatch: (%+v, %v)", out, ok)
-	}
-	sym := filepath.Join(dir, "sym.json")
-	if err := os.Symlink(path, sym); err != nil {
-		t.Fatal(err)
-	}
-	if _, ok := ReadHookManifest(sym); ok {
-		t.Fatalf("expected ReadHookManifest to reject symlink")
 	}
 }

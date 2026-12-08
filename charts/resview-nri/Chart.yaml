@@ -1,6 +1,6 @@
 apiVersion: v2
 name: resview-nri
-description: Containerd NRI plugin for per-Pod Cgroup v2 /proc and /sys resource-view virtualization (free, lscpu, iostat) without hostPath volumes
+description: Containerd NRI plugin for per-container cgroup v2 /proc and /sys resource-view virtualization (free, lscpu, iostat) without hostPath volumes
 type: application
-version: 0.2.0
-appVersion: "0.2.0"
+version: 1.0.0
+appVersion: "1.0.0"
