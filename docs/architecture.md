@@ -82,10 +82,11 @@ A fixed-layout, little-endian, memory-mapped table:
   never sees a torn record.
 - **Generations.** Reusing a slot bumps its generation. Dynamic node IDs embed
   the low 8 bits, so a cached kernel inode for a removed container returns
-  `ESTALE` instead of another container's data.
-- **Growth.** Capacity starts at 1024 slots and doubles by writing a new file
-  and atomically renaming it. Readers notice the header change and remap. The
-  hard limit is 2^23 slots, set by the node ID slot field.
+  `ENOENT` instead of another container's data.
+- **Growth.** Capacity starts at 1024 slots and doubles in place via
+  `ftruncate` and `mmap` (preserving the writer `flock`), then bumps the header
+  capacity so readers remap. The hard limit is 2^23 slots, set by the node ID
+  slot field.
 - **Safety.** The file is created `0600` and opened with `O_NOFOLLOW`; it must
   be a regular file and is rejected on bad magic, version, or slot size.
 
@@ -138,6 +139,8 @@ host sysfs topology:
   `0..n-1` keeping their real SMT, die, socket, and NUMA grouping and the
   host NUMA distances. `/proc/cpuinfo` uses the same mapping so `lscpu` and
   `/proc/cpuinfo` agree.
+- `sys-node/node<N>/meminfo` is rendered per caller from the same cgroup
+  memory inputs as `/proc/meminfo`, split by the node's share of virtual CPUs.
 - `sys-block/<dev>/stat` is rendered per caller from `io.stat` (plus host
   timings for exclusive devices); the other attributes come from the record.
 

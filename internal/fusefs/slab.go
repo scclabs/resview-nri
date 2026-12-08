@@ -197,17 +197,7 @@ func encodeRecord(rec *ContainerRecord, gen uint32, w *slotWords) {
 	w[wGenMods] = uint64(gen) | uint64(rec.Modules&ModAll)<<32
 	w[wStart] = uint64(rec.StartTimeNS)
 	w[wMem] = uint64(max(rec.MemOverrideBytes, 0))
-	w[wCPU] = uint64(uint32(clampInt(rec.CPULimit, 0, MaxVirtualCPUs))) |
-		uint64(uint32(clampInt(rec.CPUOverride, 0, MaxVirtualCPUs)))<<32
-
-	ids := slices.Clone(rec.CPUSet)
-	slices.Sort(ids)
-	ids = slices.Compact(ids)
-	ranges := encodeCPUSetRanges(ids)
-	for i, r := range ranges {
-		shift := uint(i%2) * 32
-		w[wRanges+i/2] |= (uint64(r[0]) | uint64(r[1])<<16) << shift
-	}
+	nRanges := encodeCPUWords(w, rec.CPULimit, rec.CPUOverride, rec.CPUSet)
 
 	nDisks := min(len(rec.BlockDevices), MaxSlotDisks)
 	for i := range nDisks {
@@ -242,13 +232,69 @@ func encodeRecord(rec *ContainerRecord, gen uint32, w *slotWords) {
 	packBytes(w[wCtr:wCtr+16], ctr)
 	packBytes(w[wPrefix:wPrefix+2], prefix)
 	w[wMeta] = uint64(nDisks) |
-		uint64(len(ranges))<<8 |
+		uint64(nRanges)<<8 |
 		scopeCode(rec.Scope)<<16 |
 		roundingCode(rec.CPURounding)<<24 |
 		topoCode(rec.TopologyMode)<<32 |
 		uint64(len(pod))<<40 |
 		uint64(len(ctr))<<48 |
 		uint64(len(prefix))<<56
+}
+
+// encodeCPUWords writes the CPU limit/override and cpuset range words and
+// returns the number of ranges stored.
+func encodeCPUWords(w *slotWords, limit, override int, cpuSet []int) int {
+	w[wCPU] = uint64(uint32(clampInt(limit, 0, MaxVirtualCPUs))) |
+		uint64(uint32(clampInt(override, 0, MaxVirtualCPUs)))<<32
+	clear(w[wRanges:wDisks])
+	ids := cpuSet
+	strict := true
+	for i := 1; i < len(ids) && strict; i++ {
+		strict = ids[i-1] < ids[i]
+	}
+	if !strict { // never mutate the caller's slice
+		ids = slices.Clone(ids)
+		slices.Sort(ids)
+		ids = slices.Compact(ids)
+	}
+	ranges := encodeCPUSetRanges(ids)
+	for i, r := range ranges {
+		shift := uint(i%2) * 32
+		w[wRanges+i/2] |= (uint64(r[0]) | uint64(r[1])<<16) << shift
+	}
+	return len(ranges)
+}
+
+// CPUUpdate carries the fields UpdateContainer may change.
+type CPUUpdate struct {
+	CPULimit     int
+	CPUOverride  int
+	CPURounding  CPURounding
+	TopologyMode TopologyMode
+	CPUSet       []int
+}
+
+// UpdateCPU rewrites only the CPU fields of containerID's slot in place
+// (keeping slot and generation) and reports whether it was registered.
+func (w *SlabWriter) UpdateCPU(containerID string, u CPUUpdate) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	slot, ok := w.index[containerKeyWord(containerID)]
+	if !ok {
+		return false
+	}
+	var words slotWords
+	if _, ok := readSlotWords(w.mem, slot, &words); !ok {
+		return false
+	}
+	n := encodeCPUWords(&words, u.CPULimit, u.CPUOverride, u.CPUSet)
+	const keep = ^(uint64(0xff)<<8 | uint64(0xff)<<24 | uint64(0xff)<<32)
+	words[wMeta] = words[wMeta]&keep |
+		uint64(n)<<8 |
+		roundingCode(u.CPURounding)<<24 |
+		topoCode(u.TopologyMode)<<32
+	w.writeSlotLocked(slot, &words)
+	return true
 }
 
 func clampInt(v, lo, hi int) int {
@@ -351,9 +397,60 @@ type SlabWriter struct {
 	f        *os.File
 	mem      []byte
 	capacity int
-	index    map[uint64]uint32 // key -> slot
-	free     []uint32          // free slot stack (lowest index on top)
-	gens     []uint32          // per-slot generation mirror
+	index    map[uint64]uint32   // key -> slot
+	pods     map[string][]uint32 // pod UID -> slots (DeletePod in O(containers of the pod))
+	slotPod  []string            // per-slot pod UID mirror
+	freeIdx  [][]uint32          // recycled pods slices (allocation-free churn)
+	free     []uint32            // free slot stack (lowest index on top)
+	gens     []uint32            // per-slot generation mirror
+}
+
+// slabPodKey truncates podUID exactly like the slot encoding does.
+func slabPodKey(podUID string) string {
+	if len(podUID) > podUIDMax {
+		return podUID[:podUIDMax]
+	}
+	return podUID
+}
+
+func (w *SlabWriter) indexPodLocked(slot uint32, podUID string) {
+	if w.slotPod[slot] == podUID {
+		return
+	}
+	w.unindexPodLocked(slot)
+	w.slotPod[slot] = podUID
+	if podUID == "" {
+		return
+	}
+	slots, ok := w.pods[podUID]
+	if !ok && len(w.freeIdx) > 0 {
+		slots = w.freeIdx[len(w.freeIdx)-1]
+		w.freeIdx = w.freeIdx[:len(w.freeIdx)-1]
+	}
+	w.pods[podUID] = append(slots, slot)
+}
+
+// maxFreePodIdx bounds the recycled pod-index slices kept for reuse.
+const maxFreePodIdx = 256
+
+func (w *SlabWriter) unindexPodLocked(slot uint32) {
+	old := w.slotPod[slot]
+	if old == "" {
+		return
+	}
+	w.slotPod[slot] = ""
+	slots := w.pods[old]
+	if i := slices.Index(slots, slot); i >= 0 {
+		slots = slices.Delete(slots, i, i+1)
+	}
+	if len(slots) == 0 {
+		delete(w.pods, old)
+		if len(w.freeIdx) < maxFreePodIdx {
+			w.freeIdx = append(w.freeIdx, slots[:0])
+		}
+	} else {
+		w.pods[old] = slots
+	}
 }
 
 // OpenSlabWriter opens (creating or re-initializing as needed) the slab at path
@@ -459,6 +556,8 @@ func (w *SlabWriter) reinitialize() error {
 
 func (w *SlabWriter) rebuild() {
 	w.index = make(map[uint64]uint32)
+	w.pods = make(map[string][]uint32)
+	w.slotPod = make([]string, w.capacity)
 	w.free = w.free[:0]
 	w.gens = make([]uint32, w.capacity)
 	active := 0
@@ -479,6 +578,12 @@ func (w *SlabWriter) rebuild() {
 			continue
 		}
 		w.index[key] = uint32(s)
+		meta := loadWord(w.mem, base+wMeta*8)
+		var pod [8]uint64
+		for i := range pod {
+			pod[i] = loadWord(w.mem, base+(wPod+i)*8)
+		}
+		w.indexPodLocked(uint32(s), unpackBytes(pod[:], min(metaField(meta, 40), podUIDMax)))
 		active++
 	}
 	storeWord(w.mem, hdrActive*8, uint64(active))
@@ -501,6 +606,7 @@ func (w *SlabWriter) grow() error {
 	// Keep lowest free slot on top of the stack.
 	slices.SortFunc(w.free, func(a, b uint32) int { return int(b) - int(a) })
 	w.gens = append(w.gens, make([]uint32, newCap-w.capacity)...)
+	w.slotPod = append(w.slotPod, make([]string, newCap-w.capacity)...)
 	w.capacity = newCap
 	storeWord(w.mem, hdrCap*8, uint64(newCap))
 	return nil
@@ -554,6 +660,7 @@ func (w *SlabWriter) Upsert(rec *ContainerRecord) (uint32, error) {
 	var words slotWords
 	encodeRecord(rec, w.gens[slot], &words)
 	w.writeSlotLocked(slot, &words)
+	w.indexPodLocked(slot, slabPodKey(rec.PodUID))
 	return slot, nil
 }
 
@@ -574,6 +681,7 @@ func (w *SlabWriter) Get(containerID string) (ContainerRecord, bool) {
 
 func (w *SlabWriter) deleteSlotLocked(key uint64, slot uint32) {
 	w.clearSlotLocked(slot)
+	w.unindexPodLocked(slot)
 	delete(w.index, key)
 	w.free = append(w.free, slot)
 	atomic.AddUint64(wordAt(w.mem, hdrActive*8), ^uint64(0))
@@ -597,7 +705,20 @@ func (w *SlabWriter) DeletePod(podUID string) int {
 	if podUID == "" {
 		return 0
 	}
-	return w.Retain(func(rec *ContainerRecord) bool { return rec.PodUID != podUID })
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	key := slabPodKey(podUID)
+	n := 0
+	// Delete from the tail; each delete unindexes the slot, shrinking the slice.
+	for slots := w.pods[key]; len(slots) > 0; slots = w.pods[key] {
+		slot := slots[len(slots)-1]
+		w.deleteSlotLocked(loadWord(w.mem, slotOff(slot)+wKey*8), slot)
+		if w.slotPod[slot] != "" { // defensive: never loop forever
+			w.unindexPodLocked(slot)
+		}
+		n++
+	}
+	return n
 }
 
 // Retain deletes every record for which keep returns false.
@@ -681,15 +802,20 @@ const slabRecheckInterval = time.Second
 
 // refresh (re)maps the slab when it appears, is replaced, or grows.
 func (r *SlabReader) refresh() {
+	if r.path == "" {
+		return
+	}
 	now := time.Now().UnixNano()
 	r.mu.RLock()
 	mem := r.mem
 	needGrow := mem != nil && int(loadWord(mem, hdrCap*8)) > r.mapCap
 	r.mu.RUnlock()
-	if !needGrow && now < r.nextOpen.Load() {
+	if mem != nil && !needGrow && now < r.nextOpen.Load() {
 		return
 	}
-	r.nextOpen.Store(now + int64(slabRecheckInterval))
+	if mem != nil {
+		r.nextOpen.Store(now + int64(slabRecheckInterval))
+	}
 
 	var st unix.Stat_t
 	statErr := unix.Stat(r.path, &st)
@@ -728,6 +854,7 @@ func (r *SlabReader) refresh() {
 		_ = r.f.Close()
 	}
 	r.f, r.mem, r.mapCap, r.ino = f, nm, capacity, uint64(fst.Ino)
+	r.nextOpen.Store(now + int64(slabRecheckInterval))
 	r.mapGen.Add(1)
 	r.recMu.Lock()
 	clear(r.recCache)
@@ -799,7 +926,12 @@ func (r *SlabReader) rebuildIndex() bool {
 	podIdx := make(map[string]uint32, hint)
 	var words slotWords
 	r.mu.RLock()
+	if r.mem == nil {
+		r.mu.RUnlock()
+		return false
+	}
 	gen = r.mapGen.Load()
+	counter = loadWord(r.mem, hdrChange*8)
 	for s := 0; s < r.mapCap; s++ {
 		if loadWord(r.mem, slotOff(uint32(s))+wKey*8) == 0 {
 			continue
@@ -816,7 +948,9 @@ func (r *SlabReader) rebuildIndex() bool {
 	r.mu.RUnlock()
 
 	r.idxMu.Lock()
-	r.keyIdx, r.podIdx, r.idxCounter, r.idxMapGen, r.idxValid = keyIdx, podIdx, counter, gen, true
+	if !r.idxValid || gen > r.idxMapGen || (gen == r.idxMapGen && counter >= r.idxCounter) {
+		r.keyIdx, r.podIdx, r.idxCounter, r.idxMapGen, r.idxValid = keyIdx, podIdx, counter, gen, true
+	}
 	r.idxMu.Unlock()
 	return true
 }

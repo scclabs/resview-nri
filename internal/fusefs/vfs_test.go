@@ -228,6 +228,65 @@ func TestHostTopologyView(t *testing.T) {
 	if got := readPath(t, v, "sys-node/node1/cpumap"); got != "00000004\n" {
 		t.Fatalf("node1 cpumap = %q", got)
 	}
+	// Per-node meminfo exists for every virtual node and is caller-dependent.
+	for _, n := range []string{"node0", "node1"} {
+		d, e := walk(t, v, "sys-node/"+n+"/meminfo")
+		if e.dir || !isDynamicTemplate(d.tmpl) || !v.validNode(d) {
+			t.Fatalf("%s/meminfo must be a valid caller-dependent file", n)
+		}
+	}
+	if s0, tot := v.nodeShare(0); s0 != 2 || tot != 3 {
+		t.Fatalf("node0 share = %d/%d, want 2/3", s0, tot)
+	}
+	if s1, _ := v.nodeShare(1); s1 != 1 {
+		t.Fatalf("node1 share = %d, want 1", s1)
+	}
+	if s, tot := v.nodeShare(2); s != 0 || tot != 0 {
+		t.Fatal("out-of-range node share must be 0")
+	}
+}
+
+func TestRenderNodeMeminfo(t *testing.T) {
+	in := MemInputs{MemMax: 3 << 30, MemCurrent: 1 << 30, Stat: MemStatCounters{Anon: 600 << 20, File: 300 << 20, Shmem: 100 << 20}}
+	full := string(RenderNodeMeminfo(0, 64<<20, in, 3, 3))
+	for _, want := range []string{
+		"Node 0 MemTotal:        3145728 kB\n",
+		"Node 0 MemFree:         2097152 kB\n",
+		"Node 0 MemUsed:         1048576 kB\n",
+		"Node 0 AnonPages:        614400 kB\n",
+		"Node 0 FilePages:        307200 kB\n",
+	} {
+		if !strings.Contains(full, want) {
+			t.Fatalf("missing %q in:\n%s", want, full)
+		}
+	}
+	// Two of three CPUs on node 1: two thirds of the memory.
+	if part := string(RenderNodeMeminfo(1, 64<<20, in, 2, 3)); !strings.Contains(part, "Node 1 MemTotal:        2097152 kB\n") {
+		t.Fatalf("split node meminfo:\n%s", part)
+	}
+	if RenderNodeMeminfo(0, 64<<20, in, 0, 3) != nil || RenderNodeMeminfo(0, 64<<20, in, 4, 3) != nil {
+		t.Fatal("invalid share must render nothing")
+	}
+
+	// Non-divisible 1/3 split: MemFree + MemUsed must still equal MemTotal.
+	oddIn := MemInputs{MemMax: 100 << 10, MemCurrent: 65 << 10}
+	odd := string(RenderNodeMeminfo(0, 64<<20, oddIn, 1, 3))
+	for _, want := range []string{
+		"Node 0 MemTotal:             33 kB\n",
+		"Node 0 MemFree:              11 kB\n",
+		"Node 0 MemUsed:              22 kB\n",
+	} {
+		if !strings.Contains(odd, want) {
+			t.Fatalf("missing %q in non-divisible split:\n%s", want, odd)
+		}
+	}
+
+	allocs := testing.AllocsPerRun(50, func() {
+		_ = RenderNodeMeminfo(0, 64<<20, in, 1, 3)
+	})
+	if allocs > 1 {
+		t.Fatalf("RenderNodeMeminfo allocs = %.0f, want <= 1", allocs)
+	}
 }
 
 func TestHostTopologyFallsBackWithoutSysfs(t *testing.T) {

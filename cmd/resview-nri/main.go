@@ -619,13 +619,18 @@ func runFuseWatchdog(
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			ver, alive := fusefs.PingHandoff(handoffSock)
+			st, statusErr := fusefs.QueryStatus(handoffSock)
 			_, statErr := os.Stat(meminfoPath)
-			if alive && ver == version && statErr == nil {
+			if statusErr == nil && fusefs.StatusMatchesConfig(st, version, fuseOpts) && statErr == nil {
 				continue
 			}
-			logger.Warn("FUSE watchdog detected unhealthy server; healing",
-				"alive", alive, "runningVersion", ver, "expectedVersion", version, "statErr", statErr)
+			var runningVer string
+			if st != nil {
+				runningVer = st.Version
+			}
+			logger.Warn("FUSE watchdog detected unhealthy or out-of-sync server; healing",
+				"alive", statusErr == nil, "runningVersion", runningVer, "expectedVersion", version,
+				"statusErr", statusErr, "statErr", statErr)
 			fuseMu.Lock()
 			//nolint:staticcheck // non-Linux stub always returns an error
 			err := fusefs.EnsureFuseDaemon(hostBin, runtimeRoot, version, fuseOpts, logf)

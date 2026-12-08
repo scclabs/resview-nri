@@ -20,6 +20,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -146,6 +147,46 @@ type Plugin struct {
 
 	slabOnce sync.Once
 	slabErr  error
+
+	// legacyPods caches whether the v0.2 <RuntimeRoot>/pods tree exists:
+	// 0 unknown, 1 present, 2 absent. v1 never creates it, so once it is gone
+	// container removal skips the filesystem entirely.
+	legacyPods atomic.Int32
+
+	// hookStatic caches the hook binary path and --runtime-root argument.
+	hookStaticOnce sync.Once
+	hookBin        string
+	hookRootArg    string
+}
+
+const (
+	legacyUnknown int32 = iota
+	legacyPresent
+	legacyAbsent
+)
+
+// removeLegacyView deletes a v0.2 per-Pod (ctr == nil) or per-container
+// tmpfs view, and the pods/ tree itself once it is empty.
+func (p *Plugin) removeLegacyView(pod *api.PodSandbox, ctr *api.Container) {
+	if p.legacyPods.Load() == legacyAbsent {
+		return
+	}
+	podsDir := filepath.Join(p.runtimeRoot(), "pods")
+	if p.legacyPods.Load() == legacyUnknown {
+		if _, err := os.Lstat(podsDir); errors.Is(err, os.ErrNotExist) {
+			p.legacyPods.Store(legacyAbsent)
+			return
+		}
+		p.legacyPods.Store(legacyPresent)
+	}
+	target := filepath.Join(podsDir, podKey(pod))
+	if ctr != nil {
+		target = filepath.Join(target, containerKey(ctr))
+	}
+	_ = os.RemoveAll(target)
+	if err := os.Remove(podsDir); err == nil || errors.Is(err, os.ErrNotExist) {
+		p.legacyPods.Store(legacyAbsent)
+	}
 }
 
 func (p *Plugin) slab() (*fusefs.SlabWriter, error) {
@@ -161,7 +202,37 @@ func (p *Plugin) hookPath() string {
 	if p.HookPath != "" {
 		return p.HookPath
 	}
-	return filepath.Join(DefaultHostOptDir, "bin", "resview-nri")
+	return DefaultHostOptDir + "/bin/resview-nri"
+}
+
+// hookAdjustment co-allocates everything CreateContainer returns, so a managed
+// container costs one allocation for the adjustment instead of seven.
+type hookAdjustment struct {
+	adj   api.ContainerAdjustment
+	hooks api.Hooks
+	list  [1]*api.Hook
+	hook  api.Hook
+	args  [5]string
+}
+
+const (
+	hookKeyFlag     = "--container-key="
+	hookModulesFlag = "--modules=0x"
+)
+
+// hookDynamicArgs returns "--container-key=c-<16 hex>" and "--modules=0x<hex>"
+// carved out of a single string allocation.
+func hookDynamicArgs(ctrID string, mods fusefs.Modules) (keyArg, modArg string) {
+	var buf [len(hookKeyFlag) + 2 + 16 + len(hookModulesFlag) + 16]byte
+	b := append(buf[:0], hookKeyFlag...)
+	b = append(b, "c-"...)
+	sum := sha256.Sum256([]byte(ctrID))
+	b = hex.AppendEncode(b, sum[:8])
+	keyEnd := len(b)
+	b = append(b, hookModulesFlag...)
+	b = strconv.AppendUint(b, uint64(mods), 16)
+	all := string(b)
+	return all[:keyEnd], all[keyEnd:]
 }
 
 func (p *Plugin) runtimeRoot() string {
@@ -286,6 +357,7 @@ func (p *Plugin) pruneLegacyDirs(liveKeys, liveCtrKeys map[string]bool) {
 		}
 	}
 	_ = os.RemoveAll(filepath.Join(p.runtimeRoot(), "state"))
+	p.legacyPods.Store(legacyUnknown)
 }
 
 // buildRecord resolves the policy, annotations and resources of ctr into a
@@ -332,7 +404,8 @@ func (p *Plugin) CreateContainer(_ context.Context, pod *api.PodSandbox, ctr *ap
 		return nil, nil, nil
 	}
 
-	adjust := &api.ContainerAdjustment{}
+	ha := &hookAdjustment{}
+	adjust := &ha.adj
 	if singleOOM {
 		adjust.AddLinuxUnified("memory.oom.group", "0")
 	}
@@ -362,23 +435,22 @@ func (p *Plugin) CreateContainer(_ context.Context, pod *api.PodSandbox, ctr *ap
 		return nil, nil, fmt.Errorf("register container %s/%s/%s: %w", pod.GetNamespace(), pod.GetName(), ctr.GetName(), err)
 	}
 
-	cKey := containerKey(ctr)
-	hookBin := p.hookPath()
-	adjust.AddHooks(&api.Hooks{
-		CreateContainer: []*api.Hook{{
-			Path: hookBin,
-			Args: []string{
-				hookBin,
-				"--oci-hook",
-				"--runtime-root=" + p.runtimeRoot(),
-				"--container-key=" + cKey,
-				"--modules=" + rec.Modules.Hex(),
-			},
-		}},
+	p.hookStaticOnce.Do(func() {
+		p.hookBin = p.hookPath()
+		p.hookRootArg = "--runtime-root=" + p.runtimeRoot()
 	})
+	keyArg, modArg := hookDynamicArgs(containerIdentifier(ctr), rec.Modules)
+	ha.args = [5]string{p.hookBin, "--oci-hook", p.hookRootArg, keyArg, modArg}
+	ha.hook.Path = p.hookBin
+	ha.hook.Args = ha.args[:]
+	ha.list[0] = &ha.hook
+	ha.hooks.CreateContainer = ha.list[:]
+	adjust.Hooks = &ha.hooks
 
-	p.logf("Configured resource view pod=%s/%s container=%s ctrKey=%s cpus=%d scope=%s topo=%s modules=%s blockDevs=%d singleProcessOOM=%v",
-		pod.GetNamespace(), pod.GetName(), ctr.GetName(), cKey, rec.VirtualCPUs(), rec.Scope, rec.TopologyMode, rec.Modules, len(rec.BlockDevices), singleOOM)
+	if p.Logf != nil {
+		p.logf("Configured resource view pod=%s/%s container=%s ctrKey=%s cpus=%d scope=%s topo=%s modules=%s blockDevs=%d singleProcessOOM=%v",
+			pod.GetNamespace(), pod.GetName(), ctr.GetName(), keyArg[len(hookKeyFlag):], rec.VirtualCPUs(), rec.Scope, rec.TopologyMode, rec.Modules, len(rec.BlockDevices), singleOOM)
+	}
 	return adjust, nil, nil
 }
 
@@ -397,10 +469,6 @@ func (p *Plugin) UpdateContainer(_ context.Context, pod *api.PodSandbox, ctr *ap
 		p.recordError()
 		return nil, err
 	}
-	rec, ok := w.Get(containerIdentifier(ctr))
-	if !ok {
-		return nil, nil
-	}
 	res := r
 	if res == nil || res.GetCpu() == nil {
 		res = nil
@@ -411,17 +479,22 @@ func (p *Plugin) UpdateContainer(_ context.Context, pod *api.PodSandbox, ctr *ap
 	rounding := p.resolveCPURounding(pod, ctr)
 	cpuOverride := p.resolveCPUOverride(pod, ctr)
 	topoMode := p.resolveTopologyMode(pod, ctr)
-	rec.CPURounding = rounding
-	rec.CPUOverride = cpuOverride
-	rec.TopologyMode = fusefs.ParseTopologyMode(topoMode)
-	rec.CPULimit = cpuLimitFromLinuxResourcesOpts(res, rounding, p.resolveCPUFallbackRequests(pod, ctr))
-	rec.CPUSet = extractEffectiveHostCPUSet(res, topoMode, cpuOverride, rec.CPULimit)
-	if _, err := w.Upsert(&rec); err != nil {
-		p.recordError()
-		return nil, fmt.Errorf("update container %s/%s/%s: %w", pod.GetNamespace(), pod.GetName(), ctr.GetName(), err)
+	limit := cpuLimitFromLinuxResourcesOpts(res, rounding, p.resolveCPUFallbackRequests(pod, ctr))
+	u := fusefs.CPUUpdate{
+		CPULimit:     limit,
+		CPUOverride:  cpuOverride,
+		CPURounding:  rounding,
+		TopologyMode: fusefs.ParseTopologyMode(topoMode),
+		CPUSet:       extractEffectiveHostCPUSet(res, topoMode, cpuOverride, limit),
 	}
-	p.logf("Updated resource view after in-place resize pod=%s/%s container=%s cpus=%d",
-		pod.GetNamespace(), pod.GetName(), ctr.GetName(), rec.VirtualCPUs())
+	if !w.UpdateCPU(containerIdentifier(ctr), u) {
+		return nil, nil // not registered (opted out at creation)
+	}
+	if p.Logf != nil {
+		v := fusefs.ContainerRecord{CPULimit: u.CPULimit, CPUOverride: u.CPUOverride, TopologyMode: u.TopologyMode, CPUSet: u.CPUSet}
+		p.logf("Updated resource view after in-place resize pod=%s/%s container=%s cpus=%d",
+			pod.GetNamespace(), pod.GetName(), ctr.GetName(), v.VirtualCPUs())
+	}
 	return nil, nil
 }
 
@@ -437,7 +510,7 @@ func (p *Plugin) RemoveContainer(_ context.Context, pod *api.PodSandbox, ctr *ap
 		w.Delete(containerIdentifier(ctr))
 	}
 	// v0.2 per-container tmpfs view (no-op for containers created by v1).
-	_ = os.RemoveAll(filepath.Join(p.runtimeRoot(), "pods", podKey(pod), containerKey(ctr)))
+	p.removeLegacyView(pod, ctr)
 	return nil
 }
 
@@ -452,7 +525,7 @@ func (p *Plugin) RemovePodSandbox(_ context.Context, pod *api.PodSandbox) error 
 	if w, err := p.slab(); err == nil {
 		w.DeletePod(pod.GetUid())
 	}
-	_ = os.RemoveAll(filepath.Join(p.runtimeRoot(), "pods", podKey(pod)))
+	p.removeLegacyView(pod, nil)
 	return nil
 }
 
@@ -463,7 +536,8 @@ func (p *Plugin) isEnabled(pod *api.PodSandbox, ctr *api.Container) bool {
 	ann := pod.GetAnnotations()
 	if len(ann) > 0 {
 		if ctr.GetName() != "" {
-			if val, ok := parseBoolStrict(ann[AnnotationEnablePrefix+ctr.GetName()]); ok {
+			v, _ := lookupPrefixed(ann, AnnotationEnablePrefix, ctr.GetName())
+			if val, ok := parseBoolStrict(v); ok {
 				return val
 			}
 		}
@@ -501,7 +575,8 @@ func isSingleProcessOOM(pod *api.PodSandbox, ctr *api.Container) bool {
 		return false
 	}
 	if ctr.GetName() != "" {
-		if val, ok := parseBoolStrict(ann[AnnotationSingleProcessOOMPrefix+ctr.GetName()]); ok {
+		v, _ := lookupPrefixed(ann, AnnotationSingleProcessOOMPrefix, ctr.GetName())
+		if val, ok := parseBoolStrict(v); ok {
 			return val
 		}
 	}
@@ -651,7 +726,7 @@ func getContainerOrPodAnnotation(pod *api.PodSandbox, ctr *api.Container, podKey
 		return "", false
 	}
 	if ctr != nil && ctr.GetName() != "" {
-		if v, exists := ann[prefix+ctr.GetName()]; exists {
+		if v, exists := lookupPrefixed(ann, prefix, ctr.GetName()); exists {
 			trimmed := strings.TrimSpace(v)
 			if trimmed != "" {
 				return trimmed, true
@@ -665,6 +740,14 @@ func getContainerOrPodAnnotation(pod *api.PodSandbox, ctr *api.Container, podKey
 		}
 	}
 	return "", false
+}
+
+// lookupPrefixed returns ann[prefix+name] without allocating the key.
+func lookupPrefixed(ann map[string]string, prefix, name string) (string, bool) {
+	var buf [128]byte
+	key := append(append(buf[:0], prefix...), name...)
+	v, ok := ann[string(key)]
+	return v, ok
 }
 
 func parseBoolStrict(s string) (bool, bool) {

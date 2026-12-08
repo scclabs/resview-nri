@@ -262,6 +262,24 @@ func TestPluginSynchronize(t *testing.T) {
 	if _, err := os.Stat(liveCtrDir); err != nil {
 		t.Fatalf("live legacy view removed: %v", err)
 	}
+
+	// Removing the last legacy container drops its view and the empty pods/ tree;
+	// later removals no longer touch the filesystem.
+	if err := p.RemoveContainer(ctx, pod, live); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(liveCtrDir); !os.IsNotExist(err) {
+		t.Fatalf("legacy container view not removed: %v", err)
+	}
+	if err := p.RemovePodSandbox(ctx, pod); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "pods")); !os.IsNotExist(err) {
+		t.Fatalf("empty pods/ tree not removed: %v", err)
+	}
+	if p.legacyPods.Load() != legacyAbsent {
+		t.Fatalf("legacy state = %d, want absent", p.legacyPods.Load())
+	}
 }
 
 func TestPluginBlockConfigPrefix(t *testing.T) {
@@ -485,5 +503,17 @@ func TestCPURoundingAndFallbackRequests(t *testing.T) {
 	}
 	if got := cpuLimitFromLinuxResourcesOpts(resBoth, fusefs.CPURoundingCeil, true); got != 2 {
 		t.Fatalf("quota 4 + cpuset 2 = %d, want 2", got)
+	}
+}
+
+func TestHookDynamicArgsMatchesKeyAndModules(t *testing.T) {
+	for _, m := range []fusefs.Modules{0, 1, fusefs.ModAll, 0xffffffff} {
+		for _, id := range []string{"ctr-app", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"} {
+			k, mod := hookDynamicArgs(id, m)
+			ctr := &api.Container{Id: id}
+			if k != "--container-key="+containerKey(ctr) || mod != "--modules="+m.Hex() {
+				t.Fatalf("hookDynamicArgs(%q, %#x) = %q %q", id, uint32(m), k, mod)
+			}
+		}
 	}
 }

@@ -141,6 +141,27 @@ func (r *ContainerRecord) HostTopology() bool {
 	return r.TopologyMode == TopologyHost && r.CPUOverride <= 0 && len(r.CPUSet) > 0
 }
 
+const (
+	defaultFuseWorkers = 4
+	maxFuseWorkers     = 32
+)
+
+func normalizeFuseWorkers(w int) int {
+	if w <= 0 {
+		return defaultFuseWorkers
+	}
+	if w > maxFuseWorkers {
+		return maxFuseWorkers
+	}
+	return w
+}
+
+func normalizeFuseOptions(opts FuseOptions) FuseOptions {
+	opts.Workers = normalizeFuseWorkers(opts.Workers)
+	opts.DefaultScope = ParseViewScope(string(opts.DefaultScope))
+	return opts
+}
+
 // FuseOptions configures runtime options for the detached FUSE daemon.
 type FuseOptions struct {
 	Workers        int       // default 4, clamped 1..32
@@ -164,8 +185,21 @@ type ServerStatus struct {
 	RegisteredContainers  int               `json:"registeredContainers"`
 	SlabCapacity          int               `json:"slabCapacity"`
 	LoadAvgEnabled        bool              `json:"loadAvgEnabled"`
+	DefaultScope          ViewScope         `json:"defaultScope"`
 	CapabilitiesDropped   bool              `json:"capabilitiesDropped"`
 	NodeRequests          map[string]uint64 `json:"nodeRequests"`
+}
+
+// StatusMatchesConfig reports whether a running FUSE server matches version and opts.
+func StatusMatchesConfig(st *ServerStatus, version string, opts FuseOptions) bool {
+	if st == nil {
+		return false
+	}
+	opts = normalizeFuseOptions(opts)
+	return st.Version == version &&
+		st.Workers == opts.Workers &&
+		st.LoadAvgEnabled == !opts.DisableLoadAvg &&
+		st.DefaultScope == opts.DefaultScope
 }
 
 func isValidSafeIdentifier(s string, maxLen int) bool {

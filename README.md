@@ -61,7 +61,7 @@ Served from `<runtimeRoot>/fuse/c/<container-key>/` and synthesized from the con
 | Container Path | Behavior |
 | --- | --- |
 | `/sys/devices/system/cpu` | Clean single-socket CPU topology in `virtual` mode (`online`, `present`, `possible`, `offline`, `isolated`, `kernel_max`, `cpuN/topology`, `cache`, `cpufreq`, `vulnerabilities`), or real host SMT topology when `topology-mode=host` with `cpuset`; includes ARM64 `regs/identification` support. |
-| `/sys/devices/system/node` | Coherent NUMA view (`node0` `cpulist`, `cpumap`, `distance`) matching the container's virtual CPUs in `virtual` mode, or real host NUMA topology when `topology-mode=host` with `cpuset`. |
+| `/sys/devices/system/node` | Coherent NUMA view (`node0` `cpulist`, `cpumap`, `distance`, `meminfo`; per-node memory is the container limit split by each node's share of CPUs, so `numactl --hardware` shows sizes) matching the container's virtual CPUs in `virtual` mode, or real host NUMA topology when `topology-mode=host` with `cpuset`. |
 | `/sys/block` | Block directory containing only container-owned devices (`vda`+), with live `/sys/block/<dev>/stat` for `iostat >= 12.x` and `size`, `queue/*_block_size`, `dev`, and `ro` attributes. |
 | `/proc/partitions` | Filtered partition table listing only container/Pod-owned virtual block devices. |
 
@@ -122,7 +122,7 @@ Every annotation supports both Pod-level (`resview.nri.scclabs.dev/<key>`) and c
 | `--priority-mounts` | `""` | Comma-separated mount destinations named first (`vda`, `vdb`, ...) |
 | `--ignore-mounts` | `""` | Comma-separated mount destinations to exclude from block device discovery |
 | `--allow-host-root-mounts` | `""` | Comma-separated mount destinations allowed to expose the host root disk |
-| `--disk-name-prefix` | `vd` | Virtual disk name prefix (1-8 lowercase letters) |
+| `--disk-name-prefix` | `vd` | Virtual disk name prefix (1-15 chars in `[a-zA-Z0-9_-]`) |
 | `--metrics-addr` | `""` | Optional HTTP listen address for Prometheus `/metrics` (e.g. `:9402`; disabled when empty) |
 
 ## Operations & diagnostics (`--status`, `--cleanup`)
@@ -138,7 +138,8 @@ Every annotation supports both Pod-level (`resview.nri.scclabs.dev/<key>`) and c
      "openHandles": 2, "totalRequests": 50, "totalErrors": 0, "eaccesErrors": 0,
      "emfileErrors": 0, "renderCacheHits": 10, "trackedLoadAvgCgroups": 3,
      "registeredContainers": 2, "slabCapacity": 1024, "loadAvgEnabled": true,
-     "capabilitiesDropped": true, "nodeRequests": {"meminfo": 40}}}
+     "defaultScope": "container", "capabilitiesDropped": true,
+     "nodeRequests": {"meminfo": 40}}}
   ```
   `fuseError` is set (and the exit code is `1`) when the FUSE server is unreachable. With `--metrics-addr`, the same counters are exported as `resview_nri_*` Prometheus metrics, including `resview_nri_fuse_registered_containers`, `resview_nri_fuse_slab_capacity`, `resview_nri_fuse_render_cache_hits_total`, and `resview_nri_fuse_capabilities_dropped`.
 
