@@ -334,3 +334,24 @@ func TestRenderStatProcsSwapsLoadAvgPressure(t *testing.T) {
 		t.Fatalf("RenderPressure valid = %q, want %q", got, wantPSI)
 	}
 }
+
+func TestParseIOStatForDevicesMultiPrefixLine(t *testing.T) {
+	raw := []byte(
+		"252:80 252:0 252:16 252:64 rbytes=0 wbytes=8388608 rios=0 wios=8 dbytes=0 dios=0\n" +
+			"252:48 rbytes=8192 wbytes=16777216 rios=2 wios=16 dbytes=0 dios=0\n" +
+			"8:0 rbytes=356352 wbytes=0 rios=13 wios=0 dbytes=0 dios=0\n",
+	)
+	devs := []BlockDevice{
+		{Name: "vda", Major: 252, Minor: 48},
+		{Name: "vdb", Major: 252, Minor: 64},
+	}
+	out := make([]IOStatEntry, len(devs))
+	ParseIOStatForDevices(raw, devs, out)
+
+	if out[0].RBytes != 8192 || out[0].WBytes != 16777216 || out[0].RIos != 2 || out[0].WIos != 16 {
+		t.Fatalf("vda io.stat mismatch: %+v", out[0])
+	}
+	if out[1].WBytes != 8388608 || out[1].WIos != 8 {
+		t.Fatalf("vdb io.stat mismatch (multi-prefix line): %+v", out[1])
+	}
+}
