@@ -16,14 +16,14 @@
 
 ```bash
 helm upgrade --install resview-nri oci://ghcr.io/scclabs/charts/resview-nri \
-  --namespace kube-system --version 1.0.0
+  --namespace kube-system
 ```
 
 如需启用 Prometheus 指标（端口 `9402`）并对带有 `resview=enabled` 标签的 Pod 自动开启虚拟化：
 
 ```bash
 helm upgrade --install resview-nri oci://ghcr.io/scclabs/charts/resview-nri \
-  --namespace kube-system --version 1.0.0 \
+  --namespace kube-system \
   --set metrics.addr=:9402 \
   --set policy.defaultEnabled=true \
   --set policy.podLabelSelector.resview=enabled
@@ -33,7 +33,7 @@ helm upgrade --install resview-nri oci://ghcr.io/scclabs/charts/resview-nri \
 
 ```bash
 helm upgrade --install resview-nri oci://ghcr.io/scclabs/charts/resview-nri \
-  --namespace kube-system --version 1.0.0 \
+  --namespace kube-system \
   --set 'blockDevices.priorityMounts={/mnt/data,/mnt/cache}'
 ```
 
