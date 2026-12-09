@@ -79,6 +79,7 @@ const (
 type cliConfig struct {
 	ociHook             bool
 	serveFuse           bool
+	holdFuseFD          bool
 	takeover            bool
 	healthCheck         bool
 	status              bool
@@ -120,6 +121,7 @@ type runtimeDeps struct {
 	cleanup     func(runtimeRoot, hostBin string, removeBinary bool, logf func(string, ...any)) error
 	runOCIHook  func(stdin io.Reader, args nri.HookArgs) error
 	serveFuse   func(runtimeRoot, ver string, takeover bool, opts fusefs.FuseOptions, logf func(string, ...any)) error
+	holdFuseFD  func(runtimeRoot string, logf func(string, ...any)) error
 }
 
 func defaultRuntimeDeps() runtimeDeps {
@@ -129,6 +131,7 @@ func defaultRuntimeDeps() runtimeDeps {
 		cleanup:     fusefs.CleanupRuntime,
 		runOCIHook:  nri.RunOCIHook,
 		serveFuse:   fusefs.RunDetachedFuse,
+		holdFuseFD:  fusefs.RunFuseHolder,
 	}
 }
 
@@ -157,6 +160,7 @@ func parseCLIFlags(args []string, errOut io.Writer) (cliConfig, error) {
 
 	fs.BoolVar(&cfg.ociHook, "oci-hook", false, "Run as OCI CreateContainer hook (invoked by runc/crun).")
 	fs.BoolVar(&cfg.serveFuse, "serve-fuse", false, "Run detached host-scoped FUSE server for /proc virtualization.")
+	fs.BoolVar(&cfg.holdFuseFD, "hold-fuse-fd", false, "Run detached FUSE /dev/fuse FD escrow holder for crash recovery.")
 	fs.BoolVar(&cfg.takeover, "takeover", false, "Take over an existing /dev/fuse fd via SCM_RIGHTS (--serve-fuse mode).")
 	fs.BoolVar(&cfg.healthCheck, "health-check", false, "Check daemon and FUSE readiness and exit 0 when healthy.")
 	fs.BoolVar(&cfg.status, "status", false, "Query live FUSE server status and NRI readiness and print JSON.")
@@ -269,6 +273,13 @@ func runWithIO(args []string, stdin io.Reader, stdout, stderr io.Writer, deps ru
 		Workers:        cfg.fuseWorkers,
 		DisableLoadAvg: !fusefs.DisableModules(fusefs.ModAll, disabled).Has(fusefs.ModLoadAvg),
 		DefaultScope:   fusefs.ParseViewScope(cfg.defaultScope),
+	}
+	if cfg.holdFuseFD {
+		if err := deps.holdFuseFD(cfg.runtimeRoot, logf); err != nil {
+			logger.Error("resview-nri --hold-fuse-fd failed", "err", err)
+			return 1
+		}
+		return 0
 	}
 	if cfg.serveFuse {
 		if err := deps.serveFuse(cfg.runtimeRoot, version, cfg.takeover, fuseOpts, logf); err != nil {

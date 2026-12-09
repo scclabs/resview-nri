@@ -149,6 +149,7 @@ func TestServerScopeOverridesAndVirtualNodes(t *testing.T) {
 	)
 	srv.Version = "0.2.0-test"
 	srv.workers = 4
+	srv.hostCPUs = max(srv.hostCPUs, 8)
 	srv.loadTracker = lt
 
 	var scratch [8192]byte

@@ -25,6 +25,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -139,6 +140,7 @@ type Plugin struct {
 	HookPath    string
 	Policy      PolicyConfig
 	BlockCfg    BlockConfig
+	HostCPUs    int // optional override for tests; defaults to runtime.NumCPU()
 	Metrics     *PluginMetrics
 	Logf        func(string, ...any)
 	// Slab is the state table writer. When nil it is opened lazily at
@@ -621,10 +623,18 @@ func (p *Plugin) resolveCPUFallbackRequests(pod *api.PodSandbox, ctr *api.Contai
 	return p.Policy.CPUFallbackRequests
 }
 
+func (p *Plugin) maxCPUOverride() int {
+	hostCPUs := p.HostCPUs
+	if hostCPUs <= 0 {
+		hostCPUs = runtime.NumCPU()
+	}
+	return fusefs.MaxCPUOverrideForHost(hostCPUs)
+}
+
 func (p *Plugin) resolveCPUOverride(pod *api.PodSandbox, ctr *api.Container) int {
 	if raw, ok := getContainerOrPodAnnotation(pod, ctr, AnnotationCPUOverride, AnnotationCPUOverridePrefix); ok {
 		if v, err := strconv.Atoi(raw); err == nil && v > 0 {
-			return min(v, fusefs.MaxVirtualCPUs)
+			return min(v, p.maxCPUOverride())
 		}
 	}
 	return 0

@@ -27,6 +27,63 @@ import (
 // to prevent memory/inode DoS from malformed quotas or cpuset strings.
 const MaxVirtualCPUs = 8192
 
+// MaxCPUOverrideCeiling is the hard ceiling for user-supplied cpu-override annotations.
+const MaxCPUOverrideCeiling = 1024
+
+// MaxCPUOverrideForHost returns the maximum allowed cpu-override value for a
+// node with hostCPUs logical CPUs: min(1024, 2*hostCPUs).
+func MaxCPUOverrideForHost(hostCPUs int) int {
+	if hostCPUs < 1 {
+		hostCPUs = 1
+	}
+	return min(MaxCPUOverrideCeiling, 2*hostCPUs)
+}
+
+// ParseNSpidLast extracts the innermost (container-local) PID from a Linux
+// /proc/<pid>/status payload's "NSpid:" line. If the process is in the host PID
+// namespace only (fewer than 2 columns) or the field is missing/malformed, it
+// returns 0 so callers never leak host PIDs.
+func ParseNSpidLast(statusRaw []byte) uint32 {
+	for rem := statusRaw; len(rem) > 0; {
+		var line []byte
+		if nl := bytes.IndexByte(rem, '\n'); nl >= 0 {
+			line, rem = rem[:nl], rem[nl+1:]
+		} else {
+			line, rem = rem, nil
+		}
+		rest, ok := bytes.CutPrefix(line, []byte("NSpid:"))
+		if !ok {
+			continue
+		}
+		var (
+			count int
+			last  uint64
+		)
+		for i := 0; i < len(rest); {
+			for i < len(rest) && isSpaceByte(rest[i]) {
+				i++
+			}
+			start := i
+			for i < len(rest) && !isSpaceByte(rest[i]) {
+				i++
+			}
+			if i > start {
+				v, ok := parseUint64Bytes(rest[start:i])
+				if !ok || v == 0 || v > math.MaxUint32 {
+					return 0
+				}
+				last = v
+				count++
+			}
+		}
+		if count >= 2 {
+			return uint32(last)
+		}
+		return 0
+	}
+	return 0
+}
+
 // IOStatEntry holds one major:minor line parsed from cgroup v2 io.stat.
 type IOStatEntry struct {
 	RBytes uint64

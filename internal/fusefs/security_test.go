@@ -83,3 +83,56 @@ func TestRenderDiskstatsDirectMatchesIdleDeviceGating(t *testing.T) {
 		t.Fatalf("idle exclusive device leaked host timing:\n%s", string(got))
 	}
 }
+
+func TestMaxCPUOverrideForHost(t *testing.T) {
+	if got := MaxCPUOverrideForHost(0); got != 2 {
+		t.Fatalf("MaxCPUOverrideForHost(0) = %d, want 2", got)
+	}
+	if got := MaxCPUOverrideForHost(8); got != 16 {
+		t.Fatalf("MaxCPUOverrideForHost(8) = %d, want 16", got)
+	}
+	if got := MaxCPUOverrideForHost(600); got != 1024 {
+		t.Fatalf("MaxCPUOverrideForHost(600) = %d, want 1024", got)
+	}
+}
+
+func TestParseNSpidLast(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  string
+		want uint32
+	}{
+		{
+			name: "container_pid_ns",
+			raw:  "Name:\tbash\nPid:\t41234\nNSpid:\t41234\t42\nUid:\t0\n",
+			want: 42,
+		},
+		{
+			name: "nested_docker_pid_ns",
+			raw:  "Name:\tapp\nNSpid:\t99999\t500\t7\n",
+			want: 7,
+		},
+		{
+			name: "host_pid_ns_only_never_leaks",
+			raw:  "Name:\tsystemd\nNSpid:\t12345\n",
+			want: 0,
+		},
+		{
+			name: "missing_field",
+			raw:  "Name:\tfoo\nPid:\t123\n",
+			want: 0,
+		},
+		{
+			name: "malformed",
+			raw:  "NSpid:\t123\tabc\n",
+			want: 0,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := ParseNSpidLast([]byte(tc.raw)); got != tc.want {
+				t.Fatalf("ParseNSpidLast(%q) = %d, want %d", tc.raw, got, tc.want)
+			}
+		})
+	}
+}

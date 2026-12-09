@@ -54,6 +54,9 @@ spec:
         - name: resview-nri
           image: {{ $image }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
+          env:
+            - name: GOMEMLIMIT
+              value: {{ .Values.goMemLimit | default "96MiB" | quote }}
           args:
             - --socket-path={{ .Values.nriSocketPath }}
             - --opt-dir={{ .Values.optDir }}
@@ -166,7 +169,8 @@ spec:
             path: {{ .Values.runtimeRoot }}
             type: DirectoryOrCreate
         - name: tmp
-          emptyDir: {}
+          emptyDir:
+            sizeLimit: 16Mi
       {{- with .Values.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}

@@ -171,7 +171,11 @@ func TestVirtualTopologyView(t *testing.T) {
 		t.Fatalf("freq = %q", got)
 	}
 	if got := readPath(t, v, "sys-cpu/vulnerabilities/meltdown"); got != "Not affected\n" {
-		t.Fatalf("vuln = %q", got)
+		t.Fatalf("vuln meltdown = %q", got)
+	}
+	// In virtual topology mode, host vulnerability mitigations must be sanitized.
+	if got := readPath(t, v, "sys-cpu/vulnerabilities/spectre_v2"); got != "Not affected\n" {
+		t.Fatalf("virtual vuln spectre_v2 leaked host details: %q", got)
 	}
 	if got := readPath(t, v, "sys-node/online"); got != "0\n" {
 		t.Fatalf("node online = %q", got)
@@ -206,6 +210,10 @@ func TestHostTopologyView(t *testing.T) {
 	}
 	if got := readPath(t, v, "sys-cpu/cpu0/topology/thread_siblings_list"); got != "0-1\n" {
 		t.Fatalf("cpu0 siblings = %q", got)
+	}
+	// In host topology mode, real vulnerability details are preserved.
+	if got := readPath(t, v, "sys-cpu/vulnerabilities/spectre_v2"); got != "Mitigation: Retpolines\n" {
+		t.Fatalf("host vuln spectre_v2 = %q, want Mitigation: Retpolines\\n", got)
 	}
 	if got := readPath(t, v, "sys-cpu/cpu2/topology/thread_siblings_list"); got != "2\n" {
 		t.Fatalf("cpu2 siblings = %q", got)

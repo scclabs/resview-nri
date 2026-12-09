@@ -36,6 +36,8 @@ const (
 	handleShards        = 64
 	maxOpenHandles      = 65536
 	maxHandlesPerCgroup = 512
+	maxHandlesPerPod    = 1024
+	maxBytesPerPod      = 8 * 1024 * 1024 // 8 MiB pinned openHandle.data per Pod
 
 	renderCacheTTL      = 50 * time.Millisecond
 	renderCacheShards   = 16
@@ -59,13 +61,15 @@ type callerIdentity struct {
 }
 
 type openHandle struct {
-	nodeID   uint64
-	id       callerIdentity
-	pid      uint32
-	quotaKey string
-	size     uint64
-	eofKnown bool
-	data     []byte
+	nodeID      uint64
+	id          callerIdentity
+	pid         uint32
+	quotaKey    string
+	podKey      string
+	pinnedBytes int64
+	size        uint64
+	eofKnown    bool
+	data        []byte
 }
 
 type handleShard struct {
@@ -271,32 +275,81 @@ func (s *Server) initHandleShards() {
 
 func (s *Server) shard(fh uint64) *handleShard { return &s.handles[fh&(handleShards-1)] }
 
-// acquireQuota reserves one handle slot for key, enforcing global and
-// per-cgroup limits so one container cannot exhaust the server's handles.
-func (s *Server) acquireQuota(key string) bool {
+func podQuotaKey(id callerIdentity) string {
+	if id.podUID != "" {
+		return id.podUID
+	}
+	return id.podCg
+}
+
+// acquireQuota reserves one handle slot for cgKey/podKey, enforcing global,
+// per-cgroup, and per-Pod limits so nested containers in one Pod cannot exhaust
+// the server's global handle pool.
+func (s *Server) acquireQuota(cgKey, podKey string) bool {
 	if s.openCount.Add(1) > maxOpenHandles {
 		s.openCount.Add(-1)
 		return false
 	}
 	s.quotaMu.Lock()
 	defer s.quotaMu.Unlock()
-	if s.cgHandles[key] >= maxHandlesPerCgroup {
+	if s.cgHandles[cgKey] >= maxHandlesPerCgroup {
 		s.openCount.Add(-1)
 		return false
 	}
-	s.cgHandles[key]++
+	if podKey != "" && s.podHandles[podKey] >= maxHandlesPerPod {
+		s.openCount.Add(-1)
+		return false
+	}
+	s.cgHandles[cgKey]++
+	if podKey != "" {
+		s.podHandles[podKey]++
+	}
 	return true
 }
 
-func (s *Server) releaseQuota(key string) {
+func (s *Server) releaseQuota(cgKey, podKey string, pinnedBytes int64) {
 	s.openCount.Add(-1)
 	s.quotaMu.Lock()
-	if n := s.cgHandles[key] - 1; n <= 0 {
-		delete(s.cgHandles, key)
+	if n := s.cgHandles[cgKey] - 1; n <= 0 {
+		delete(s.cgHandles, cgKey)
 	} else {
-		s.cgHandles[key] = n
+		s.cgHandles[cgKey] = n
+	}
+	if podKey != "" {
+		if n := s.podHandles[podKey] - 1; n <= 0 {
+			delete(s.podHandles, podKey)
+		} else {
+			s.podHandles[podKey] = n
+		}
+		if pinnedBytes > 0 {
+			if rem := s.podBytes[podKey] - pinnedBytes; rem <= 0 {
+				delete(s.podBytes, podKey)
+			} else {
+				s.podBytes[podKey] = rem
+			}
+		}
 	}
 	s.quotaMu.Unlock()
+}
+
+// adjustPodBytes updates the per-Pod pinned openHandle.data byte counter.
+// Positive deltas are rejected (returning false) if they would exceed maxBytesPerPod.
+func (s *Server) adjustPodBytes(podKey string, delta int64) bool {
+	if podKey == "" || delta == 0 {
+		return true
+	}
+	s.quotaMu.Lock()
+	defer s.quotaMu.Unlock()
+	if delta > 0 && s.podBytes[podKey]+delta > maxBytesPerPod {
+		return false
+	}
+	next := s.podBytes[podKey] + delta
+	if next <= 0 {
+		delete(s.podBytes, podKey)
+	} else {
+		s.podBytes[podKey] = next
+	}
+	return true
 }
 
 func (s *Server) openHandles() int { return int(s.openCount.Load()) }
@@ -676,14 +729,15 @@ func (s *Server) handleOpen(hdr fuseInHeader, scratch *[8192]byte) {
 		s.replyStatus(hdr.Unique, -int32(unix.EACCES))
 		return
 	}
-	if !s.acquireQuota(id.ctrCg) {
+	pKey := podQuotaKey(id)
+	if !s.acquireQuota(id.ctrCg, pKey) {
 		s.replyStatus(hdr.Unique, -int32(unix.EMFILE))
 		return
 	}
 	fh := s.fhSeq.Add(1)
 	sh := s.shard(fh)
 	sh.mu.Lock()
-	sh.m[fh] = &openHandle{nodeID: hdr.NodeID, id: id, pid: hdr.Pid, quotaKey: id.ctrCg}
+	sh.m[fh] = &openHandle{nodeID: hdr.NodeID, id: id, pid: hdr.Pid, quotaKey: id.ctrCg, podKey: pKey}
 	sh.mu.Unlock()
 	s.replyStruct(hdr.Unique, fuseOpenOut{Fh: fh, OpenFlags: fuseOpenDirectIO})
 }
@@ -697,7 +751,7 @@ func (s *Server) handleRelease(hdr fuseInHeader, body []byte) {
 		delete(sh.m, in.Fh)
 		sh.mu.Unlock()
 		if ok {
-			s.releaseQuota(h.quotaKey)
+			s.releaseQuota(h.quotaKey, h.podKey, h.pinnedBytes)
 		}
 	}
 	s.replyStatus(hdr.Unique, 0)
@@ -748,9 +802,26 @@ func (s *Server) handleRead(hdr fuseInHeader, body []byte, scratch *[8192]byte) 
 		cur.size = dataLen
 		cur.eofKnown = true
 		if end >= dataLen {
+			if cur.pinnedBytes > 0 {
+				s.adjustPodBytes(cur.podKey, -cur.pinnedBytes)
+				cur.pinnedBytes = 0
+			}
 			cur.data = nil // release the buffered payload after the final chunk
 		} else {
-			cur.data = data
+			newBytes := int64(len(data))
+			delta := newBytes - cur.pinnedBytes
+			if s.adjustPodBytes(cur.podKey, delta) {
+				cur.data = data
+				cur.pinnedBytes = newBytes
+			} else {
+				// Pod exceeded its pinned buffer cap; drop cached payload and
+				// re-render on subsequent reads rather than growing RSS unboundedly.
+				if cur.pinnedBytes > 0 {
+					s.adjustPodBytes(cur.podKey, -cur.pinnedBytes)
+					cur.pinnedBytes = 0
+				}
+				cur.data = nil
+			}
 		}
 	}
 	sh.mu.Unlock()
@@ -972,15 +1043,13 @@ func (s *Server) renderRoot(nodeID uint64, id *callerIdentity, sr *SlotRecord, e
 					total = uint64(max(s.readCgroupLimit(statsCg, "pids.current", scratch), 0))
 				}
 				total = max(total, running)
-				lastPID := snap.LastPID
-				if lastPID == 0 {
-					lastPID = pid
-				}
+				lastPID := s.translateToInnerPID(snap.LastPID, pid, scratch)
 				return RenderLoadAvg(snap.Load1, snap.Load5, snap.Load15, running, total, lastPID), 0
 			}
 		}
 		pidsCur := uint64(max(s.readCgroupLimit(statsCg, "pids.current", scratch), 0))
-		return RenderLoadAvg(0, 0, 0, 1, max(pidsCur, 1), pid), 0
+		lastPID := s.translateToInnerPID(pid, pid, scratch)
+		return RenderLoadAvg(0, 0, 0, 1, max(pidsCur, 1), lastPID), 0
 
 	case nodePressureCPU:
 		raw, _ := s.readCgroupPressure(statsCg, ctrCg, "cpu.pressure", scratch)
@@ -1250,7 +1319,7 @@ func (s *Server) readCgroupCPUStat(dir string, scratch *[8192]byte) CPUStatCount
 
 func (s *Server) effectiveCPUs(ctrCg, podCg string, rec *ContainerRecord, scratch *[8192]byte) int {
 	if rec != nil && rec.CPUOverride > 0 {
-		return min(rec.CPUOverride, MaxVirtualCPUs)
+		return min(rec.CPUOverride, MaxCPUOverrideForHost(s.hostCPUs))
 	}
 	rounding := CPURoundingCeil
 	if rec != nil && rec.CPURounding != "" {
@@ -1306,6 +1375,33 @@ func (s *Server) readCgroupCPUSet(dir string, scratch *[8192]byte) int {
 		return n
 	}
 	return 0
+}
+
+// translateToInnerPID resolves a host PID to its innermost (container-local)
+// PID via /proc/<pid>/status NSpid so /proc/loadavg never leaks host PIDs.
+// Falls back to translating callerPID and finally to 1.
+func (s *Server) translateToInnerPID(hostPID, callerPID uint32, scratch *[8192]byte) uint32 {
+	proc := s.procDir()
+	if hostPID > 0 {
+		if inner := readInnerPID(proc, hostPID, scratch); inner > 0 {
+			return inner
+		}
+	}
+	if callerPID > 0 && callerPID != hostPID {
+		if inner := readInnerPID(proc, callerPID, scratch); inner > 0 {
+			return inner
+		}
+	}
+	return 1
+}
+
+func readInnerPID(procRoot string, hostPID uint32, scratch *[8192]byte) uint32 {
+	p := filepath.Join(procRoot, strconv.FormatUint(uint64(hostPID), 10), "status")
+	raw, ok := readSmallFileBuf(p, scratch[:])
+	if !ok {
+		return 0
+	}
+	return ParseNSpidLast(raw)
 }
 
 // detectHostCPUs counts online host CPUs from sysfs (independent of this

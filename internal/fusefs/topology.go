@@ -283,9 +283,19 @@ func buildCPUView(h *HostSysfs, rec *ContainerRecord, fallbackCPUs int) *cpuView
 	}
 	n = clampInt(n, 1, MaxVirtualCPUs)
 	v := &cpuView{n: n, all: seqInts(n)}
-	v.vulnNames, v.vulnVals = h.vulnerabilities()
+	vulnNames, vulnVals := h.vulnerabilities()
 	if rec.HostTopology() && buildHostCPUView(h, rec.CPUSet, v) {
+		v.vulnNames, v.vulnVals = vulnNames, vulnVals
 		return v
+	}
+	// In virtual topology mode, sanitize CPU vulnerability details so host
+	// microarchitecture and mitigation flags are not leaked.
+	if len(vulnNames) > 0 {
+		v.vulnNames = vulnNames
+		v.vulnVals = make([]string, len(vulnNames))
+		for i := range v.vulnVals {
+			v.vulnVals[i] = "Not affected\n"
+		}
 	}
 	tmpl := h.cpu(0)
 	v.cpus = make([]vCPU, n)

@@ -30,6 +30,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -69,6 +70,9 @@ const (
 	maxFuseIOSize = 131072
 
 	maxFuseLogBytes = 10 * 1024 * 1024 // 10 MiB
+
+	defaultFuseMemLimitBytes = 96 << 20        // 96 MiB Go soft memory limit for --serve-fuse
+	defaultCgroupMemMaxBytes = 128 * 1024 * 1024 // 128 MiB hard cgroup memory.max for resview-fused
 
 	hostMeminfoTTL = 5 * time.Second
 	hostCPUInfoTTL = 10 * time.Second
@@ -219,11 +223,13 @@ type Server struct {
 	stopOnce  sync.Once
 	workerWG  sync.WaitGroup
 
-	fhSeq     atomic.Uint64
-	handles   [handleShards]handleShard
-	openCount atomic.Int64
-	quotaMu   sync.Mutex
-	cgHandles map[string]int
+	fhSeq      atomic.Uint64
+	handles    [handleShards]handleShard
+	openCount  atomic.Int64
+	quotaMu    sync.Mutex
+	cgHandles  map[string]int
+	podHandles map[string]int
+	podBytes   map[string]int64
 
 	renders [renderCacheShards]renderShard
 	dirfds  dirfdCache
@@ -239,6 +245,7 @@ type Server struct {
 	totalErrors     atomic.Uint64
 	eaccesErrors    atomic.Uint64
 	emfileErrors    atomic.Uint64
+	panicRecovered  atomic.Uint64
 	renderHits      atomic.Uint64
 	nodeCounters    [nodeLastFixed + 1]atomic.Uint64
 	legacyBlockReqs atomic.Uint64
@@ -293,6 +300,8 @@ func NewServer(cfg ServerConfig) *Server {
 		stopPipeW:    -1,
 		loopDone:     make(chan struct{}),
 		cgHandles:    make(map[string]int),
+		podHandles:   make(map[string]int),
+		podBytes:     make(map[string]int64),
 		views:        make(map[uint32]*slotView),
 		cpuInfoByNum: make(map[int][]byte),
 	}
@@ -334,6 +343,12 @@ func EnsureFuseDaemon(selfBin, runtimeRoot, version string, opts FuseOptions, lo
 				}
 			}
 		}
+	}
+
+	// Ensure the FD-escrow holder is running so an unexpected crash of
+	// --serve-fuse does not abort the /dev/fuse superblock for running pods.
+	if err := EnsureFuseHolder(selfBin, runtimeRoot, logf); err != nil {
+		logf("warning: FUSE FD holder unavailable (%v); continuing without crash escrow", err)
 	}
 
 	// A same-version server whose options changed (e.g. scope/workers/loadavg)
@@ -485,6 +500,12 @@ func CleanupRuntime(runtimeRoot, hostBin string, removeBinary bool, logf func(st
 			logf("FUSE server shut down cleanly via %s", handoffSock)
 		}
 	}
+	holderSock := filepath.Join(cleanRoot, holderSockName)
+	if _, statErr := os.Lstat(holderSock); statErr == nil {
+		if err := ShutdownHolder(holderSock); err != nil {
+			logf("warning: holder shutdown on %s failed: %v", holderSock, err)
+		}
+	}
 
 	fuseDir := filepath.Join(cleanRoot, "fuse")
 	if isMountPoint(fuseDir) {
@@ -499,7 +520,7 @@ func CleanupRuntime(runtimeRoot, hostBin string, removeBinary bool, logf func(st
 	for _, sub := range []string{"fuse", "pods", "state"} {
 		_ = os.RemoveAll(filepath.Join(cleanRoot, sub))
 	}
-	for _, file := range []string{"handoff.sock", "fused.log", "fused.log.1", SlabFileName, "hook.json"} {
+	for _, file := range []string{"handoff.sock", holderSockName, "fused.log", "fused.log.1", SlabFileName, "hook.json"} {
 		_ = os.Remove(filepath.Join(cleanRoot, file))
 	}
 	_ = os.Remove(cleanRoot)
@@ -519,6 +540,9 @@ func CleanupRuntime(runtimeRoot, hostBin string, removeBinary bool, logf func(st
 // multiple workers until handed off or shut down.
 func RunDetachedFuse(runtimeRoot, version string, takeover bool, opts FuseOptions, logf func(string, ...any)) error {
 	opts = normalizeFuseOptions(opts)
+	if os.Getenv("GOMEMLIMIT") == "" {
+		debug.SetMemoryLimit(defaultFuseMemLimitBytes)
+	}
 
 	runtime.LockOSThread()
 	if err := unix.Unshare(unix.CLONE_FS); err != nil {
@@ -584,23 +608,35 @@ func RunDetachedFuse(runtimeRoot, version string, takeover bool, opts FuseOption
 	defer srv.dirfds.closeAll()
 
 	var (
-		fd  int
-		err error
+		fd         int
+		err        error
+		holderSock = filepath.Join(runtimeRoot, holderSockName)
 	)
 	if takeover {
 		fd, err = requestFDFromOldServer(handoffSock)
 		if err != nil {
-			wrappedLogf("Takeover failed (%v); falling back to fresh FUSE mount", err)
+			wrappedLogf("Takeover failed (%v); checking FD holder before fresh FUSE mount", err)
 			takeover = false
+		}
+	}
+	if !takeover && isMountPoint(fuseDir) {
+		if heldFD, hErr := RequestFDFromHolder(holderSock); hErr == nil {
+			fd = heldFD
+			takeover = true
+			wrappedLogf("Recovered live /dev/fuse fd from holder sock=%s (zero ENOTCONN)", holderSock)
 		}
 	}
 	if !takeover {
 		// Clear any dead FUSE mount left by an unclean host crash before remounting.
+		_ = ClearFDInHolder(holderSock)
 		_ = unix.Unmount(fuseDir, unix.MNT_DETACH)
 		fd, err = mountFreshFuse(fuseDir)
 		if err != nil {
 			return err
 		}
+	}
+	if err := StoreFDInHolder(holderSock, fd); err != nil {
+		wrappedLogf("warning: failed to escrow /dev/fuse fd in holder: %v", err)
 	}
 	if err := unix.SetNonblock(fd, true); err != nil {
 		_ = unix.Close(fd)
@@ -797,6 +833,9 @@ func (s *Server) handleHandoffConn(conn net.Conn) handoffAction {
 		return handoffTakeover
 	case "SHUTDOWN":
 		s.stopLoop()
+		if s.HandoffSock != "" {
+			_ = ClearFDInHolder(filepath.Join(filepath.Dir(s.HandoffSock), holderSockName))
+		}
 		if s.fuseFD >= 0 {
 			_ = unix.Close(s.fuseFD)
 			s.fuseFD = -1
@@ -928,8 +967,25 @@ func (s *Server) serveWorker() {
 		if rn < int(unsafe.Sizeof(fuseInHeader{})) {
 			continue
 		}
-		s.dispatch(pktBuf[:rn], &scratch)
+		s.dispatchSafe(pktBuf[:rn], &scratch)
 	}
+}
+
+// dispatchSafe wraps dispatch with per-request panic recovery so a bug or
+// unexpected input on one request replies -EIO and never crashes --serve-fuse.
+func (s *Server) dispatchSafe(pkt []byte, scratch *[8192]byte) {
+	hdr := *(*fuseInHeader)(unsafe.Pointer(&pkt[0]))
+	defer func() {
+		if r := recover(); r != nil {
+			s.panicRecovered.Add(1)
+			s.logf("recovered panic in FUSE dispatch opcode=%d node=%d pid=%d unique=%d: %v\n%s",
+				hdr.Opcode, hdr.NodeID, hdr.Pid, hdr.Unique, r, debug.Stack())
+			if hdr.Opcode != fuseOpForget && hdr.Opcode != fuseOpBatchForget {
+				s.replyStatus(hdr.Unique, -int32(unix.EIO))
+			}
+		}
+	}()
+	s.dispatch(pkt, scratch)
 }
 
 func (s *Server) dispatch(pkt []byte, scratch *[8192]byte) {
@@ -1094,6 +1150,7 @@ func moveToHostCgroup(cgroupRoot, name string) {
 	}
 	_ = os.WriteFile(filepath.Join(dir, "cgroup.procs"), []byte(strconv.Itoa(os.Getpid())+"\n"), 0o644)
 	_ = os.WriteFile(filepath.Join(dir, "memory.low"), []byte("16777216\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(dir, "memory.max"), []byte(strconv.FormatInt(defaultCgroupMemMaxBytes, 10)+"\n"), 0o644)
 }
 
 // EnsureSharedDir turns dir into an MS_SHARED mount point so child mounts
