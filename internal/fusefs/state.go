@@ -393,7 +393,7 @@ func ExtractContainerIDFromCgroup(cgroupPath string) string {
 			}
 			continue
 		}
-		if strings.HasPrefix(seg, "crio-conmon-") {
+		if strings.HasPrefix(seg, "crio-conmon-") || seg == "docker" || seg == "docker-daemon" {
 			return ""
 		}
 		if id, ok := strings.CutPrefix(seg, "cri-containerd-"); ok {
