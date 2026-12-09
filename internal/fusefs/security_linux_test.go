@@ -158,18 +158,23 @@ func TestSecurityDispatchSafePanicRecovery(t *testing.T) {
 		_ = unix.Close(sv[1])
 	}()
 	srv.fuseFD = sv[0]
-	// Force a nil-pointer panic inside dispatch (handleLookup touches s.slab).
+	// Force a nil-pointer panic inside dispatch (handleLookup on nodeCtrRoot
+	// dereferences s.slab for a valid c-<16hex> container key), and restore
+	// srv.slab before t.Cleanup runs.
+	savedSlab := srv.slab
 	srv.slab = nil
+	defer func() { srv.slab = savedSlab }()
 
+	const key = "c-0123456789abcdef\x00"
 	hdr := fuseInHeader{
-		Len:    uint32(unsafe.Sizeof(fuseInHeader{})) + 4,
+		Len:    uint32(unsafe.Sizeof(fuseInHeader{})) + uint32(len(key)),
 		Opcode: fuseOpLookup,
 		Unique: 777,
 		NodeID: nodeCtrRoot,
 	}
-	pkt := make([]byte, unsafe.Sizeof(hdr)+4)
+	pkt := make([]byte, unsafe.Sizeof(hdr)+uintptr(len(key)))
 	copy(pkt, unsafe.Slice((*byte)(unsafe.Pointer(&hdr)), unsafe.Sizeof(hdr)))
-	copy(pkt[unsafe.Sizeof(hdr):], "foo\x00")
+	copy(pkt[unsafe.Sizeof(hdr):], key)
 
 	var scratch [8192]byte
 	srv.dispatchSafe(pkt, &scratch)
