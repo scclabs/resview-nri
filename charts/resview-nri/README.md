@@ -8,14 +8,14 @@
 
 ```bash
 helm upgrade --install resview-nri oci://ghcr.io/scclabs/charts/resview-nri \
-  --namespace kube-system --version 1.0.0
+  --namespace kube-system
 ```
 
 ### 按策略自动启用并开启 Prometheus 监控
 
 ```bash
 helm upgrade --install resview-nri oci://ghcr.io/scclabs/charts/resview-nri \
-  --namespace kube-system --version 1.0.0 \
+  --namespace kube-system \
   --set metrics.addr=:9402 \
   --set policy.defaultEnabled=true \
   --set policy.podLabelSelector.resview=enabled
@@ -25,7 +25,7 @@ helm upgrade --install resview-nri oci://ghcr.io/scclabs/charts/resview-nri \
 
 ```bash
 helm upgrade --install resview-nri oci://ghcr.io/scclabs/charts/resview-nri \
-  --namespace kube-system --version 1.0.0 \
+  --namespace kube-system \
   --set 'blockDevices.priorityMounts={/mnt/data,/mnt/cache}'
 ```
 
