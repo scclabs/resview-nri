@@ -553,6 +553,91 @@ func TestSwapMaxZeroOverridesPodLimit(t *testing.T) {
 	}
 }
 
+func TestNestedDockerDynamicSysCPUOnline(t *testing.T) {
+	tmp := t.TempDir()
+	cgRoot := filepath.Join(tmp, "cgroup")
+	procRoot := filepath.Join(tmp, "proc")
+	podUID := "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+	podRel := "/kubepods.slice/kubepods-burstable.slice/kubepods-burstable-podaaaaaaaa_bbbb_cccc_dddd_eeeeeeeeeeee.slice"
+	outerRel := podRel + "/cri-containerd-outerdevbox0001.scope"
+	innerDefaultRel := podRel + "/docker/innerdefault0001"
+	innerLimitedRel := podRel + "/docker/innerlimited0002"
+
+	for _, rel := range []string{podRel, outerRel, innerDefaultRel, innerLimitedRel} {
+		if err := os.MkdirAll(filepath.Join(cgRoot, strings.TrimPrefix(rel, "/")), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mustWrite := func(p, body string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mustWrite(filepath.Join(cgRoot, strings.TrimPrefix(podRel, "/"), "cpu.max"), "400000 100000\n")
+	mustWrite(filepath.Join(cgRoot, strings.TrimPrefix(outerRel, "/"), "cpu.max"), "400000 100000\n")
+	mustWrite(filepath.Join(cgRoot, strings.TrimPrefix(innerDefaultRel, "/"), "cpu.max"), "400000 100000\n")
+	mustWrite(filepath.Join(cgRoot, strings.TrimPrefix(innerLimitedRel, "/"), "cpu.max"), "200000 100000\n")
+	mustWrite(filepath.Join(procRoot, "5001", "cgroup"), "0::"+outerRel+"\n")
+	mustWrite(filepath.Join(procRoot, "5002", "cgroup"), "0::"+innerDefaultRel+"\n")
+	mustWrite(filepath.Join(procRoot, "5003", "cgroup"), "0::"+innerLimitedRel+"\n")
+	mustWrite(filepath.Join(procRoot, "5004", "cgroup"), "0::/system.slice/sshd.service\n")
+
+	srv := newTestServer(t, tmp, cgRoot, procRoot, ViewScopeContainer, ContainerRecord{
+		ContainerID: "outerdevbox0001",
+		PodUID:      podUID,
+		CPULimit:    4,
+		CPURounding: CPURoundingCeil,
+		Modules:     ModAll,
+	})
+	key, ok := ParseContainerKey(ContainerKey("outerdevbox0001"))
+	if !ok {
+		t.Fatal("ParseContainerKey failed")
+	}
+	sr, ok := srv.slab.LookupKey(key)
+	if !ok {
+		t.Fatal("LookupKey failed")
+	}
+
+	onlineID := encodeDyn(sr.Slot, sr.Gen, 0, tCPUOnline, 0)
+	offlineID := encodeDyn(sr.Slot, sr.Gen, 0, tCPUOnline+3, 0)
+	cpu1OnlineID := encodeDyn(sr.Slot, sr.Gen, 1, tCPUOnlineN, 0)
+	cpu2OnlineID := encodeDyn(sr.Slot, sr.Gen, 2, tCPUOnlineN, 0)
+	var scratch [8192]byte
+
+	// Host caller fails closed with EACCES.
+	if _, errno := srv.renderNodeForPIDScratch(onlineID, 5004, &scratch); errno != -int32(unix.EACCES) {
+		t.Fatalf("host caller online errno = %d, want -EACCES", errno)
+	}
+	// Outer DevBox container sees all 4 CPUs online.
+	if got, errno := srv.renderNodeForPIDScratch(onlineID, 5001, &scratch); errno != 0 || string(got) != "0-3\n" {
+		t.Fatalf("outer online = (%q, %d), want (\"0-3\\n\", 0)", string(got), errno)
+	}
+	// Inner docker run without --cpus sees all 4 Pod CPUs online.
+	if got, errno := srv.renderNodeForPIDScratch(onlineID, 5002, &scratch); errno != 0 || string(got) != "0-3\n" {
+		t.Fatalf("inner default online = (%q, %d), want (\"0-3\\n\", 0)", string(got), errno)
+	}
+	if got, errno := srv.renderNodeForPIDScratch(offlineID, 5002, &scratch); errno != 0 || string(got) != "\n" {
+		t.Fatalf("inner default offline = (%q, %d), want (\"\\n\", 0)", string(got), errno)
+	}
+	// Inner docker run --cpus 2 sees 0-1 online, 2-3 offline, cpu1/online=1, cpu2/online=0.
+	if got, errno := srv.renderNodeForPIDScratch(onlineID, 5003, &scratch); errno != 0 || string(got) != "0-1\n" {
+		t.Fatalf("inner limited online = (%q, %d), want (\"0-1\\n\", 0)", string(got), errno)
+	}
+	if got, errno := srv.renderNodeForPIDScratch(offlineID, 5003, &scratch); errno != 0 || string(got) != "2-3\n" {
+		t.Fatalf("inner limited offline = (%q, %d), want (\"2-3\\n\", 0)", string(got), errno)
+	}
+	if got, errno := srv.renderNodeForPIDScratch(cpu1OnlineID, 5003, &scratch); errno != 0 || string(got) != "1\n" {
+		t.Fatalf("inner limited cpu1/online = (%q, %d), want (\"1\\n\", 0)", string(got), errno)
+	}
+	if got, errno := srv.renderNodeForPIDScratch(cpu2OnlineID, 5003, &scratch); errno != 0 || string(got) != "0\n" {
+		t.Fatalf("inner limited cpu2/online = (%q, %d), want (\"0\\n\", 0)", string(got), errno)
+	}
+}
+
 // newTestServer builds a Server backed by a fresh slab holding recs.
 func newTestServer(t testing.TB, tmp, cgRoot, procRoot string, scope ViewScope, recs ...ContainerRecord) *Server {
 	t.Helper()

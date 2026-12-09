@@ -115,6 +115,15 @@ func TestExtractContainerIDFromCgroup(t *testing.T) {
 			want: "outerdind",
 		},
 		{
+			// docker-nri sibling cgroup beneath Pod slice skips container ID so FUSE falls back to Pod lookup.
+			in:   "/kubepods.slice/kubepods-burstable.slice/kubepods-burstable-pod12345678_1234_1234_1234_123456789abc.slice/docker/0123456789abcdef0123456789abcdef",
+			want: "",
+		},
+		{
+			in:   "/kubepods/burstable/pod12345678-1234-1234-1234-123456789abc/docker-daemon",
+			want: "",
+		},
+		{
 			in:   "/kubepods.slice/kubepods-pod12345678_1234_1234_1234_123456789abc.slice",
 			want: "",
 		},

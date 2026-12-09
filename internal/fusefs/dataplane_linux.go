@@ -835,6 +835,32 @@ func (s *Server) renderNode(nodeID uint64, id *callerIdentity, pid uint32, scrat
 			s.renderStore(&key, out, now)
 			return out, 0
 		}
+		if d.tmpl == tCPUOnline || d.tmpl == tCPUOnline+3 || d.tmpl == tCPUOnlineN {
+			if id.ctrCg == "" {
+				return nil, -int32(unix.EACCES)
+			}
+			_, exact := s.lookupRecord(id)
+			if !exact {
+				onlineN := clampInt(s.callerCPUs(id, &v.sr.Rec, false, scratch), 1, v.cpu.n)
+				if onlineN < v.cpu.n {
+					switch d.tmpl {
+					case tCPUOnline:
+						return append(AppendCPUList(nil, seqInts(onlineN)), '\n'), 0
+					case tCPUOnline + 3:
+						off := make([]int, v.cpu.n-onlineN)
+						for i := range off {
+							off[i] = onlineN + i
+						}
+						return append(AppendCPUList(nil, off), '\n'), 0
+					case tCPUOnlineN:
+						if d.item < onlineN {
+							return []byte("1\n"), 0
+						}
+						return []byte("0\n"), 0
+					}
+				}
+			}
+		}
 		return v.render(d), 0
 	}
 	if id.ctrCg == "" {

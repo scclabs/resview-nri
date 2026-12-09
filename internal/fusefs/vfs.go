@@ -208,7 +208,9 @@ func isDirTemplate(t int) bool {
 func isProcTemplate(t int) bool { return t == tPartitions }
 
 // isDynamicTemplate reports files whose content depends on the caller cgroup.
-func isDynamicTemplate(t int) bool { return t == tBlkStat || t == tNodeMeminfo }
+func isDynamicTemplate(t int) bool {
+	return t == tBlkStat || t == tNodeMeminfo || t == tCPUOnline || t == tCPUOnline+3 || t == tCPUOnlineN
+}
 
 // nodeShare returns the CPU count of virtual NUMA node i and the total.
 func (v *slotView) nodeShare(i int) (cpus, total int) {
