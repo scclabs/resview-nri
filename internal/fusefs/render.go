@@ -410,42 +410,16 @@ func ParseCPUSetCount(raw []byte) int {
 	return total
 }
 
-func parseIOStatFields(rest []byte) IOStatEntry {
-	var e IOStatEntry
-	for len(rest) > 0 {
-		var tok []byte
-		tok, rest = nextTokenBytes(rest)
-		if len(tok) == 0 {
-			break
-		}
-		eq := bytes.IndexByte(tok, '=')
-		if eq <= 0 {
-			continue
-		}
-		k := tok[:eq]
-		v, ok := parseUint64Bytes(tok[eq+1:])
-		if !ok {
-			continue
-		}
-		switch string(k) {
-		case "rbytes":
-			e.RBytes = v
-		case "wbytes":
-			e.WBytes = v
-		case "rios":
-			e.RIos = v
-		case "wios":
-			e.WIos = v
-		case "dbytes":
-			e.DBytes = v
-		case "dios":
-			e.DIos = v
-		}
-	}
-	return e
-}
-
 // ParseIOStatForDevices extracts io.stat entries strictly for devs without map allocations.
+//
+// Some kernels (e.g. Linux 5.15 with blk-iocost / RBD devices) emit empty
+// major:minor prefixes without a trailing newline before the next device on
+// the same line, e.g.:
+//
+//	252:80 252:0 252:16 252:64 rbytes=0 wbytes=8388608 rios=0 wios=8 dbytes=0 dios=0
+//
+// Scan tokens across each line so every major:minor starts a new device record
+// and subsequent key=value fields populate that device's entry.
 func ParseIOStatForDevices(raw []byte, devs []BlockDevice, out []IOStatEntry) {
 	for len(raw) > 0 {
 		var line []byte
@@ -456,18 +430,51 @@ func ParseIOStatForDevices(raw []byte, devs []BlockDevice, out []IOStatEntry) {
 			line = raw
 			raw = nil
 		}
-		devTok, rest := nextTokenBytes(line)
-		if len(devTok) == 0 {
-			continue
-		}
-		maj, min, ok := parseMajorMinorBytes(devTok)
-		if !ok {
-			continue
-		}
-		for i := range devs {
-			if devs[i].Major == maj && devs[i].Minor == min {
-				out[i] = parseIOStatFields(rest)
+		curIdx := -1
+		rest := line
+		for len(rest) > 0 {
+			var tok []byte
+			tok, rest = nextTokenBytes(rest)
+			if len(tok) == 0 {
 				break
+			}
+			eq := bytes.IndexByte(tok, '=')
+			if eq < 0 {
+				maj, min, ok := parseMajorMinorBytes(tok)
+				if !ok {
+					curIdx = -1
+					continue
+				}
+				curIdx = -1
+				for i := range devs {
+					if devs[i].Major == maj && devs[i].Minor == min {
+						curIdx = i
+						out[i] = IOStatEntry{}
+						break
+					}
+				}
+				continue
+			}
+			if curIdx < 0 || eq == 0 {
+				continue
+			}
+			v, ok := parseUint64Bytes(tok[eq+1:])
+			if !ok {
+				continue
+			}
+			switch string(tok[:eq]) {
+			case "rbytes":
+				out[curIdx].RBytes = v
+			case "wbytes":
+				out[curIdx].WBytes = v
+			case "rios":
+				out[curIdx].RIos = v
+			case "wios":
+				out[curIdx].WIos = v
+			case "dbytes":
+				out[curIdx].DBytes = v
+			case "dios":
+				out[curIdx].DIos = v
 			}
 		}
 	}

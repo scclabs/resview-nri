@@ -14,12 +14,12 @@
 
 ```json
 {
-  "version": "1.0.0",
+  "version": "0.2.0",
   "nriReady": true,
   "nriSocket": true,
   "fuseAlive": true,
   "fuseStatus": {
-    "version": "1.0.0",
+    "version": "0.2.0",
     "pid": 1234,
     "uptimeSeconds": 12.5,
     "workers": 4,
