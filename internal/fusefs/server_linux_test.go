@@ -206,8 +206,10 @@ func TestServerScopeOverridesAndVirtualNodes(t *testing.T) {
 	}
 
 	// Loadavg and Stat with live ProcCounts (including procs_blocked from LoadAvgSnapshot).
+	// RNRI-03 translates last_pid into the caller's inner PID namespace (fallback 1 when
+	// synthetic host PID 1004 has no /proc/1004/status NSpid entry).
 	la, errno := srv.renderNodeForPIDScratch(nodeLoadavg, 1003, &scratch)
-	if errno != 0 || !strings.Contains(string(la), " 2/4 1004\n") {
+	if errno != 0 || !strings.Contains(string(la), " 2/4 1\n") {
 		t.Fatalf("sibling loadavg = %q errno=%d", string(la), errno)
 	}
 	stOut, errno := srv.renderNodeForPIDScratch(nodeStat, 1003, &scratch)
