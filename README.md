@@ -1,29 +1,25 @@
 # resview-nri
 
-Zero-port containerd and CRI-O NRI plugin (`05-resview-nri`) that gives unprivileged Kubernetes Pods accurate, container-scoped views for `free`, `lscpu`, `iostat`, `top`, `uptime`, `/proc/loadavg`, `/proc/swaps`, and `/proc/pressure/*` under PSA `baseline` (zero `hostPath` volumes in workload Pods, zero Mutating Webhook), plus optional per-container single-process OOM isolation.
+面向 containerd 与 CRI-O 的零端口 NRI 插件（`05-resview-nri`），在 PSA `baseline` 安全标准下为非特权 Kubernetes Pod 提供精准的容器级 `free`、`lscpu`、`iostat`、`top`、`uptime`、`/proc/loadavg`、`/proc/swaps` 与 `/proc/pressure/*` 资源视图（业务 Pod **零 `hostPath` 卷**、**零 Mutating Webhook**），并支持可选的按容器单进程 OOM 隔离。
 
-## How it works
+## 核心特性
 
-1. **Pod & container policy / opt-in annotations**:
-   - By default (`--default-enabled=false`), containers opt in via `resview.nri.scclabs.dev/enable: "true"` or `resview.nri.scclabs.dev/enable.<container>: "true"`.
-   - Alternatively, set `--default-enabled` with `--include-namespaces`, `--exclude-namespaces`, and `--pod-label-selector` to enable virtualization across matching workloads automatically while allowing per-Pod/per-container overrides.
-   - `resview.nri.scclabs.dev/single-process-oom.<container>: "true"` (or Pod-level `single-process-oom: "true"`) sets cgroup v2 `memory.oom.group=0` on `<container>` so an OOMing child process is killed individually without terminating PID 1.
-2. **Single dynamic FUSE data plane**: A detached host-level FUSE v7 server (`--serve-fuse`) serves every virtual file, including the per-container `/sys/devices/system/{cpu,node}`, `/sys/block`, and `/proc/partitions` trees, from `<runtimeRoot>/fuse/`. Root files (`/proc/{meminfo,cpuinfo,stat,uptime,loadavg,diskstats,swaps}`, `/proc/pressure/*`) are rendered per caller PID from its cgroup v2 (`memory.*`, `cpu.*`, `io.stat`, `pids.current`, PSI, and a kernel-style 5s EWMA load average). Per-container trees live under `fuse/c/<container-key>/` and are synthesized on demand from the container's record in `state.slab`; there are no per-container tmpfs mounts or files on disk. After setup the server drops every capability except `CAP_DAC_READ_SEARCH`.
-3. **`state.slab` control plane**: The NRI plugin is the single writer of `<runtimeRoot>/state.slab`, a fixed-record mmap table (one slot per container, seqlock-protected, `flock`-guarded). `CreateContainer`, `UpdateContainer` (In-Place Pod Vertical Scaling), `RemoveContainer`, and `RemovePodSandbox` update slots in place, and the FUSE server reads them lock-free, so resizes are visible immediately with no remount. `Synchronize` reconciles the table with the runtime after restarts.
-4. **OCI hook**: `CreateContainer` injects an OCI `createContainer` hook (`--oci-hook --runtime-root=... --container-key=<id> --modules=0x<mask>`) that bind-mounts the enabled views into the container rootfs. Targets are opened with `openat2(RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS|RESOLVE_NO_MAGICLINKS)` (falling back to an `O_NOFOLLOW` component walk), so a hostile image cannot redirect mounts via symlinks.
-5. **Zero-downtime upgrades**: DaemonSet rolling updates hand off the open `/dev/fuse` fd via Unix socket `SCM_RIGHTS` (`handoff.sock`) so running containers never see `ENOTCONN`. Hooks injected by v0.2 (`--pod-key`) keep working, and their containers are adopted into `state.slab` on the first `Synchronize`.
-6. **Block device discovery for `iostat` (including Raw Block PVCs)**: Registered at slot `05` so it runs before other mount-adjusting NRI plugins, `resview-nri` resolves filesystem-backed and Raw Block (`volumeMode: Block`) PVC mounts to whole-disk `(major, minor)` pairs, names them `<prefix>a`, `<prefix>b`, ... (`--disk-name-prefix`, default `vd`; `--priority-mounts` are named first), and filters `/proc/diskstats`, `/proc/partitions`, and `/sys/block` to container-owned disks. The host root disk is never exposed unless the mount destination is listed in `--allow-host-root-mounts`.
+- **无侵入与安全合规**：无需修改业务 Pod 权限，无需挂载 `hostPath`，无需部署 Webhook，天然兼容 Pod Security Admission `baseline`。
+- **容器级 `/proc` 与 `/sys` 虚拟化**：统一由宿主机独立 FUSE v7 数据面按调用方 cgroup v2 与 `state.slab` 实时渲染，磁盘零每容器临时文件，支持原地垂直扩缩容（In-Place Pod Vertical Scaling）即时生效。
+- **模块化按需开关**：支持按全局、Pod 或容器粒度灵活启用/禁用 12 个虚拟化模块，支持 `container` / `pod` 视图范围及 `virtual` / `host` CPU/NUMA 拓扑模式。
+- **零停机平滑升级**：DaemonSet 滚动更新时通过 Unix Socket `SCM_RIGHTS` 移交 `/dev/fuse` 文件描述符，运行中容器不断连、不出现 `ENOTCONN`。
+- **单进程 OOM 隔离**：支持通过注解配置 cgroup v2 `memory.oom.group=0`，使 OOM 时仅终止单个子进程而非杀死 PID 1。
 
-See [`docs/architecture.md`](docs/architecture.md) for the full design.
+## 快速开始
 
-## Quick start
+### 1. 安装 DaemonSet（默认按需开启）
 
 ```bash
 helm upgrade --install resview-nri oci://ghcr.io/scclabs/charts/resview-nri \
   --namespace kube-system --version 1.0.0
 ```
 
-To enable Prometheus metrics scraping on port `9402` and policy-driven enablement for Pods labeled `resview=enabled`:
+如需启用 Prometheus 指标（端口 `9402`）并对带有 `resview=enabled` 标签的 Pod 自动开启虚拟化：
 
 ```bash
 helm upgrade --install resview-nri oci://ghcr.io/scclabs/charts/resview-nri \
@@ -33,170 +29,52 @@ helm upgrade --install resview-nri oci://ghcr.io/scclabs/charts/resview-nri \
   --set policy.podLabelSelector.resview=enabled
 ```
 
-Environments with well-known data-disk mounts can map them to stable names, e.g. `--set 'blockDevices.priorityMounts={/mnt/data,/mnt/cache}'` (`vda`, `vdb`).
+如环境中存在固定的数据盘挂载路径，可将其映射为稳定的虚拟磁盘名（如 `vda`、`vdb`）：
 
-## Virtualized files
+```bash
+helm upgrade --install resview-nri oci://ghcr.io/scclabs/charts/resview-nri \
+  --namespace kube-system --version 1.0.0 \
+  --set 'blockDevices.priorityMounts={/mnt/data,/mnt/cache}'
+```
 
-### Per-caller views (`/proc`)
+更多 Helm 部署参数请参见 [Helm Chart 文档](charts/resview-nri/README.md)。
 
-Served per caller PID from `<runtimeRoot>/fuse/` using the caller's cgroup v2 hierarchy (never falling back to host `/proc` values):
+### 2. 为 Pod 启用资源视图
 
-| Container Path | FUSE Node | Source & Behavior |
+在默认模式（`--default-enabled=false`）下，通过 Pod 或容器注解即可按需启用：
+
+```yaml
+metadata:
+  annotations:
+    resview.nri.scclabs.dev/enable: "true"
+    # 可选：为指定容器开启单进程 OOM 隔离
+    resview.nri.scclabs.dev/single-process-oom.app: "true"
+```
+
+所有注解、模块开关及 CLI 参数详见 [配置参考](docs/configuration.md)。
+
+## 虚拟化视图一览
+
+| 类别 | 容器内路径 | 数据来源与行为 |
 | --- | --- | --- |
-| `/proc/meminfo` | `meminfo` | Cgroup `memory.max`, `memory.current`, `memory.stat`, and `memory.swap.*`; overrides host-leaking fields (`CommitLimit`, `Committed_AS`, `HugePages_*`, `DirectMap*`, etc.). |
-| `/proc/cpuinfo` | `cpuinfo` | Synthesized logical CPU stanzas up to container/Pod vCPU count; supports both x86_64 and ARM64 (`processor : N`, `BogoMIPS`, `Features`, `CPU implementer/architecture/variant/part/revision`). |
-| `/proc/stat` | `stat` | Per-vCPU usage derived from `cpu.stat` plus live cgroup `processes`, `procs_running`, and `procs_blocked`. |
-| `/proc/uptime` | `uptime` | Container/Pod uptime from `StartTimeNS` and idle time derived from `cpu.stat` and vCPU count. |
-| `/proc/loadavg` | `loadavg` | Kernel-style 5s EWMA `1m`/`5m`/`15m` load averages plus `<running>/<total> <lastPID>` (disable with the `loadavg` module). |
-| `/proc/diskstats` | `diskstats` | Filtered strictly to Pod/container-owned virtual block devices (`vda`, `vdb`, ...) from cgroup `io.stat` and exclusive RWO device timings. |
-| `/proc/swaps` | `swaps` | Virtual swap usage from cgroup v2 `memory.swap.max` / `memory.swap.current` (emits header-only when swap is not configured). |
-| `/proc/pressure/cpu` | `pressure-cpu` | Cgroup v2 `cpu.pressure` PSI (`some ...`), falling back to safe zero PSI lines rather than host PSI. |
-| `/proc/pressure/memory` | `pressure-memory` | Cgroup v2 `memory.pressure` PSI (`some ...` / `full ...`), falling back to safe zero PSI lines. |
-| `/proc/pressure/io` | `pressure-io` | Cgroup v2 `io.pressure` PSI (`some ...` / `full ...`), falling back to safe zero PSI lines. |
+| 按调用方 `/proc` 视图 | `/proc/meminfo`、`/proc/cpuinfo`、`/proc/stat`、`/proc/uptime`、`/proc/loadavg`、`/proc/diskstats`、`/proc/swaps`、`/proc/pressure/{cpu,memory,io}` | 由 `<runtimeRoot>/fuse/` 按调用方 PID 所属 cgroup v2 实时渲染，绝不回退泄露宿主机 `/proc` 值。 |
+| 按容器动态子树 | `/sys/devices/system/cpu`、`/sys/devices/system/node`、`/sys/block`、`/proc/partitions` | 由 `<runtimeRoot>/fuse/c/<container-key>/` 根据 `state.slab` 记录按需合成，资源变更下次读取即生效。 |
 
-### Per-container trees (`/sys`, `/proc/partitions`)
+详细字段说明与模块列表请参见 [配置参考](docs/configuration.md)。
 
-Served from `<runtimeRoot>/fuse/c/<container-key>/` and synthesized from the container's `state.slab` record, so `UpdateContainer` changes take effect on the next read. `fuse/c/` cannot be listed, and a container only sees its own subtrees because the hook bind-mounts just those (the FUSE root is never visible inside containers).
+## 运行时与架构支持
 
-| Container Path | Behavior |
+- **containerd 与 CRI-O 兼容**：通过标准 NRI Unix Socket（默认 `/var/run/nri/nri.sock`，可在 Helm 中通过 `nriSocketPath` 配置）同时支持 containerd 和 CRI-O。cgroup v2 路径解析兼容 systemd 与 cgroupfs 两种驱动（`cri-containerd-<id>.scope`、`crio-<id>.scope` 且排除 `crio-conmon-*`、`pod<uid>/<id>`、`pod<uid>/crio-<id>`），并严格在 Pod UID 段之后定位外层容器 ID。
+- **Raw Block PVC（`volumeMode: Block`）支持**：除文件系统挂载的 PVC 外，块设备发现还支持将原始块设备节点解析为整盘 `(major, minor)`，在 `/proc/diskstats`、`/proc/partitions` 和 `/sys/block` 中暴露为 `vda`+，不泄露宿主机磁盘。
+- **ARM64 支持**：同时支持 `linux/amd64` 与 `linux/arm64`。`/proc/cpuinfo` 兼容 ARM64 字段（`processor`、`BogoMIPS`、`Features`、`CPU implementer/architecture/variant/part/revision`），`/sys/devices/system/cpu` 保留 ARM64 `regs/identification` 属性。
+- **多容器 Pod 隔离**：每个容器拥有独立的 `state.slab` 记录与 `fuse/c/<container-key>/` 视图子树，可分别配置 `scope`、CPU/内存覆盖值、取整方式、模块集合与块设备列表。
+
+## 文档导航
+
+| 文档 | 内容说明 |
 | --- | --- |
-| `/sys/devices/system/cpu` | Clean single-socket CPU topology in `virtual` mode (`online`, `present`, `possible`, `offline`, `isolated`, `kernel_max`, `cpuN/topology`, `cache`, `cpufreq`, `vulnerabilities`), or real host SMT topology when `topology-mode=host` with `cpuset`; includes ARM64 `regs/identification` support. |
-| `/sys/devices/system/node` | Coherent NUMA view (`node0` `cpulist`, `cpumap`, `distance`, `meminfo`; per-node memory is the container limit split by each node's share of CPUs, so `numactl --hardware` shows sizes) matching the container's virtual CPUs in `virtual` mode, or real host NUMA topology when `topology-mode=host` with `cpuset`. |
-| `/sys/block` | Block directory containing only container-owned devices (`vda`+), with live `/sys/block/<dev>/stat` for `iostat >= 12.x` and `size`, `queue/*_block_size`, `dev`, and `ro` attributes. |
-| `/proc/partitions` | Filtered partition table listing only container/Pod-owned virtual block devices. |
-
-### Modules
-
-Each row above is a module that can be disabled globally (`--disabled-modules`) or per Pod/container (`modules` annotation): `meminfo`, `cpuinfo`, `stat`, `uptime`, `loadavg`, `diskstats`, `swaps`, `pressure`, `sys-cpu`, `sys-node`, `sys-block`, `partitions`. The `modules` annotation accepts either a whitelist (`"meminfo,cpuinfo"` enables exactly those) or toggles applied to the defaults (`"-loadavg,+sys-block"`). Unknown names are ignored.
-
-## Pod & container annotations
-
-Every annotation supports both Pod-level (`resview.nri.scclabs.dev/<key>`) and container-specific (`resview.nri.scclabs.dev/<key>.<container>`) forms. Container-specific annotations take precedence over Pod-level annotations, which take precedence over daemon policy defaults.
-
-| Annotation | Values | Description |
-| --- | --- | --- |
-| `resview.nri.scclabs.dev/enable` / `enable.<ctr>` | `"true"` \| `"false"` | Explicitly enable or disable `/proc` and `/sys` virtualization. |
-| `resview.nri.scclabs.dev/single-process-oom` / `single-process-oom.<ctr>` | `"true"` \| `"false"` | Set cgroup v2 `memory.oom.group=0` so OOM kills individual child processes rather than PID 1. |
-| `resview.nri.scclabs.dev/scope` / `scope.<ctr>` | `"container"` \| `"pod"` | Report the calling container's own cgroup (`container`, default) or the Pod's aggregate cgroup (`pod`). |
-| `resview.nri.scclabs.dev/modules` / `modules.<ctr>` | whitelist or `+`/`-` toggles | Select modules per Pod or container (see [Modules](#modules)). |
-| `resview.nri.scclabs.dev/cpu-rounding` / `cpu-rounding.<ctr>` | `"ceil"` \| `"round"` \| `"floor"` | Rounding mode when converting fractional CFS CPU quota to integer vCPUs (minimum `1` when quota > 0). |
-| `resview.nri.scclabs.dev/cpu-fallback-requests` / `cpu-fallback-requests.<ctr>` | `"true"` \| `"false"` | Fall back to CPU requests when no CPU limit is set on the container. |
-| `resview.nri.scclabs.dev/cpu-override` / `cpu-override.<ctr>` | positive integer | Override the synthesized virtual CPU count directly (capped at `8192`). |
-| `resview.nri.scclabs.dev/mem-override` / `mem-override.<ctr>` | quantity or bytes (e.g. `"4Gi"`) | Override the total memory reported in `/proc/meminfo`. |
-| `resview.nri.scclabs.dev/topology-mode` / `topology-mode.<ctr>` | `"virtual"` \| `"host"` | `/sys/devices/system/{cpu,node}` topology mode: `"virtual"` (default) synthesizes a single-socket/single-NUMA layout; `"host"` reflects real host NUMA/SMT topology when `cpuset` is configured. |
-
-## CLI flags
-
-| Flag | Default | Description |
-| --- | --- | --- |
-| `--socket-path` | `/var/run/nri/nri.sock` | Path to containerd or CRI-O NRI socket |
-| `--ready-file` | `/tmp/resview-nri.ready` | Local readiness file written while connected to NRI |
-| `--plugin-name` | `resview-nri` | NRI plugin name |
-| `--plugin-idx` | `05` | NRI plugin index (two digits; run before other mount-adjusting plugins) |
-| `--opt-dir` | `/opt/resview-nri` | Host directory where static `resview-nri` binary is installed |
-| `--runtime-root` | `/run/resview-nri` | Host runtime directory for the FUSE mount, `state.slab`, and `handoff.sock` |
-| `--serve-fuse` | `false` | Run detached host-scoped FUSE server |
-| `--takeover` | `false` | Take over `/dev/fuse` fd via `SCM_RIGHTS` (`--serve-fuse` mode) |
-| `--oci-hook` | `false` | Run as OCI `CreateContainer` hook (invoked by the OCI runtime) |
-| `--container-key` | `""` | Container key (`--oci-hook` mode) |
-| `--modules` | `""` | Enabled module mask as `0x`-prefixed hex (`--oci-hook` mode) |
-| `--pod-key` | `""` | Deprecated: set only by hooks injected by v0.2 (`--oci-hook` mode) |
-| `--health-check` | `false` | Verify NRI socket, readiness file, and FUSE mount health |
-| `--status` | `false` | Query live FUSE server status via `handoff.sock` and print JSON diagnostics |
-| `--cleanup` | `false` | Gracefully shut down the detached FUSE server, unmount FUSE, and clean `--runtime-root` |
-| `--cleanup-binary` | `false` | With `--cleanup`, also remove the host binary installed under `--opt-dir` |
-| `--version` | `false` | Print version and exit |
-| `--log-level` | `info` | Log verbosity level |
-| `--log-format` | `text` | Log output format (`text` or `json`) |
-| `--fuse-workers` | `4` | Concurrent FUSE worker goroutines (clamped `1..32`) |
-| `--disable-loadavg` | `false` | Deprecated shorthand for adding `loadavg` to `--disabled-modules` |
-| `--default-enabled` | `false` | Enable virtualization by default for Pods matching policy filters |
-| `--include-namespaces` | `""` | Comma-separated namespace allowlist for policy matching |
-| `--exclude-namespaces` | `kube-system,kube-public,kube-node-lease` | Comma-separated namespace denylist for policy matching (empty excludes nothing) |
-| `--pod-label-selector` | `""` | Comma-separated `key=value` Pod label selector filter |
-| `--default-scope` | `container` | Default view scope (`container` or `pod`) |
-| `--cpu-rounding` | `ceil` | Default fractional CPU quota rounding (`ceil`, `round`, or `floor`) |
-| `--cpu-fallback-requests` | `false` | Fall back to CPU requests when CPU limit is unset |
-| `--topology-mode` | `virtual` | Default `/sys/devices/system/{cpu,node}` topology mode (`virtual` single-socket/single-NUMA or `host` reflecting real host NUMA/SMT topology when `cpuset` is configured) |
-| `--disabled-modules` | `""` | Comma-separated [modules](#modules) to disable globally (unknown names are rejected) |
-| `--priority-mounts` | `""` | Comma-separated mount destinations named first (`vda`, `vdb`, ...) |
-| `--ignore-mounts` | `""` | Comma-separated mount destinations to exclude from block device discovery |
-| `--allow-host-root-mounts` | `""` | Comma-separated mount destinations allowed to expose the host root disk |
-| `--disk-name-prefix` | `vd` | Virtual disk name prefix (1-15 chars in `[a-zA-Z0-9_-]`) |
-| `--metrics-addr` | `""` | Optional HTTP listen address for Prometheus `/metrics` (e.g. `:9402`; disabled when empty) |
-
-## Operations & diagnostics (`--status`, `--cleanup`)
-
-- **Inspect FUSE daemon status**:
-  ```bash
-  /opt/resview-nri/bin/resview-nri --status --runtime-root=/run/resview-nri
-  ```
-  Connects to `<runtimeRoot>/handoff.sock` and prints a JSON report:
-  ```json
-  {"version": "...", "nriReady": true, "nriSocket": true, "fuseAlive": true,
-   "fuseStatus": {"version": "...", "pid": 1234, "uptimeSeconds": 12.5, "workers": 4,
-     "openHandles": 2, "totalRequests": 50, "totalErrors": 0, "eaccesErrors": 0,
-     "emfileErrors": 0, "renderCacheHits": 10, "trackedLoadAvgCgroups": 3,
-     "registeredContainers": 2, "slabCapacity": 1024, "loadAvgEnabled": true,
-     "defaultScope": "container", "capabilitiesDropped": true,
-     "nodeRequests": {"meminfo": 40}}}
-  ```
-  `fuseError` is set (and the exit code is `1`) when the FUSE server is unreachable. With `--metrics-addr`, the same counters are exported as `resview_nri_*` Prometheus metrics, including `resview_nri_fuse_registered_containers`, `resview_nri_fuse_slab_capacity`, `resview_nri_fuse_render_cache_hits_total`, and `resview_nri_fuse_capabilities_dropped`.
-
-- **Clean node teardown / uninstall**:
-  ```bash
-  /opt/resview-nri/bin/resview-nri --cleanup --cleanup-binary \
-    --runtime-root=/run/resview-nri --opt-dir=/opt/resview-nri
-  ```
-  Issues a `SHUTDOWN` command to the detached FUSE daemon, waits for workers to drain, performs a clean `MNT_DETACH` unmount of `<runtimeRoot>/fuse`, removes `state.slab` and socket files under `--runtime-root`, and (when `--cleanup-binary` is set) deletes the installed binary under `--opt-dir`.
-
-## Runtime & architecture support
-
-- **CRI-O compatibility**: `resview-nri` works over the standard NRI Unix socket (`--socket-path=/var/run/nri/nri.sock`, configurable via `nriSocketPath` in Helm) for both containerd and CRI-O. Cgroup v2 path parsing handles both systemd and cgroupfs drivers (`cri-containerd-<id>.scope`, `crio-<id>.scope` excluding `crio-conmon-*`, `pod<uid>/<id>`, and `pod<uid>/crio-<id>`), walking segments strictly after the Pod UID segment so nested containers resolve to the outer Kubernetes container ID.
-- **Raw Block PVC (`volumeMode: Block`) support**: In addition to filesystem-mounted PVCs, block device discovery resolves raw block PVC device nodes (`volumeMode: Block`) to whole-disk `(major, minor)` entries, exposing them as `vda`+ in `/proc/diskstats`, `/proc/partitions`, and `/sys/block` without leaking host disks.
-- **ARM64 support**: Supports `linux/amd64` and `linux/arm64`. `/proc/cpuinfo` rendering handles ARM64 stanza fields (`processor`, `BogoMIPS`, `Features`, `CPU implementer/architecture/variant/part/revision`), and `/sys/devices/system/cpu` synthesis preserves ARM64 `regs/identification` attributes.
-- **Multi-container Pod isolation**: Each container has its own `state.slab` record and `fuse/c/<container-key>/` tree. Independent `scope`, CPU/memory overrides, rounding, modules, and block device lists apply per container.
-
-## Helm values
-
-See [`charts/resview-nri/values.yaml`](charts/resview-nri/values.yaml) for the full configuration file:
-
-| Key | Default | Description |
-| --- | --- | --- |
-| `image.repository` | `ghcr.io/scclabs/resview-nri` | Container image repository |
-| `image.tag` | `""` (uses `Chart.appVersion`) | Container image tag override |
-| `image.pullPolicy` | `IfNotPresent` | Container image pull policy |
-| `imagePullSecrets` | `[]` | Image pull secrets |
-| `nriSocketPath` | `/var/run/nri/nri.sock` | Host NRI socket path (containerd or CRI-O) |
-| `optDir` | `/opt/resview-nri` | Host directory where static binary is installed |
-| `runtimeRoot` | `/run/resview-nri` | Host runtime directory for the FUSE mount and `state.slab` |
-| `pluginName` | `resview-nri` | NRI plugin name |
-| `pluginIdx` | `"05"` | NRI plugin slot index |
-| `logLevel` | `info` | Log verbosity (`--log-level`) |
-| `logFormat` | `text` | Log format (`--log-format`) |
-| `fuseWorkers` | `4` | Concurrent FUSE worker goroutines (`--fuse-workers`) |
-| `disableLoadAvg` | `false` | Deprecated alias for `policy.disabledModules: [loadavg]` |
-| `policy.defaultEnabled` | `false` | Enable virtualization by default for matching Pods (`--default-enabled`) |
-| `policy.includeNamespaces` | `[]` | Namespace allowlist (`--include-namespaces`) |
-| `policy.excludeNamespaces` | `["kube-system","kube-public","kube-node-lease"]` | Namespace denylist (`--exclude-namespaces`; always rendered, so `[]` excludes nothing) |
-| `policy.podLabelSelector` | `{}` | Map of `k: v` Pod labels formatted deterministically into `--pod-label-selector` |
-| `policy.defaultScope` | `container` | Default view scope (`container` or `pod`) |
-| `policy.cpuRounding` | `ceil` | Default CPU quota rounding (`ceil`, `round`, or `floor`) |
-| `policy.cpuFallbackRequests` | `false` | Fall back to CPU requests when limits are unset |
-| `policy.topologyMode` | `virtual` | Default sysfs CPU/NUMA topology mode (`virtual` single-socket/single-NUMA, or `host` reflecting real host NUMA/SMT topology when `cpuset` is configured) |
-| `policy.disabledModules` | `[]` | Virtualization modules to disable globally (`--disabled-modules`) |
-| `blockDevices.priorityMounts` | `[]` | Mount destinations named first (`vda`, `vdb`, ...) (`--priority-mounts`) |
-| `blockDevices.ignoreMounts` | `[]` | Mount destinations excluded from block device discovery (`--ignore-mounts`) |
-| `blockDevices.allowHostRootMounts` | `[]` | Mount destinations allowed to expose the host root disk (`--allow-host-root-mounts`) |
-| `blockDevices.diskNamePrefix` | `vd` | Virtual disk name prefix (`--disk-name-prefix`) |
-| `metrics.addr` | `""` | Prometheus HTTP listen address (e.g. `":9402"`). When non-empty, passes `--metrics-addr`, adds container port `metrics`, and adds `prometheus.io/scrape`, `prometheus.io/port`, and `prometheus.io/path` annotations to the Pod template |
-| `priorityClassName` | `system-node-critical` | DaemonSet Pod priority class |
-| `nodeSelector` | `{}` | DaemonSet node selector |
-| `tolerations` | `[{"operator":"Exists"}]` | DaemonSet tolerations |
-| `affinity` | `{}` | DaemonSet affinity |
-| `resources` | `requests: 10m/16Mi`, `limits: 200m/128Mi` | DaemonSet container resource requests/limits |
-
-## Security model
-
-- **DaemonSet**: Runs with `hostNetwork: false`, `automountServiceAccountToken: false` (no Kubernetes API permissions or RBAC objects), `enableServiceLinks: false`, and `readOnlyRootFilesystem: true`. `hostPID: true`, `privileged: true`, and `Bidirectional` mount propagation on `runtimeRoot` are required (the host `/sys/fs/cgroup` is mounted read-only) to `setns` into `/proc/1/ns/mnt`, open `/dev/fuse`, read `/proc/<pid>/cgroup`, and propagate FUSE mounts to the host namespace. When `metrics.addr` is empty (default), no listening ports are exposed.
-- **FUSE & OCI hook isolation**: Fail-closed cgroup resolution (callers outside a Kubernetes Pod cgroup get `EACCES`; never falls back to host `/proc/meminfo`, `/proc/diskstats`, or host PSI), anti-spoofing outer container ID resolution (walks cgroup segments strictly after the Pod UID segment), `openat2(RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS)` symlink-safe OCI bind mounts, only the container's own subtrees bind-mounted (non-enumerable `fuse/c/`), capability drop to `CAP_DAC_READ_SEARCH` after setup, bounded CPU/handle (512 per cgroup)/tracker limits, a trusted-directory check before installing the host hook binary, rotated `fused.log` (`0o600` with `O_NOFOLLOW`), OOM protection (`oom_score_adj`), and `SO_PEERCRED` UID verification on `handoff.sock`.
+| [架构与工作原理](docs/architecture.md) | 整体架构、NRI 控制面、`state.slab` 共享内存表、FUSE 数据面、OCI Hook 与零停机升级机制 |
+| [配置参考](docs/configuration.md) | 虚拟化文件详解、模块化开关、Pod/容器注解参考与完整 CLI 参数说明 |
+| [运维与诊断指南](docs/operations.md) | `--status` 状态查询、`--health-check` 健康检查、Prometheus 监控指标与 `--cleanup` 节点清理卸载 |
+| [安全模型](docs/security.md) | DaemonSet 最小权限、FUSE 权限降级与 Fail-Closed 隔离、OCI Hook 防符号链接劫持与通信校验 |
+| [Helm Chart 文档](charts/resview-nri/README.md) | Helm 安装升级示例与完整 `values.yaml` 参数参考 |
