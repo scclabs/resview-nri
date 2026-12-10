@@ -22,6 +22,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 	"unsafe"
 
@@ -106,5 +107,203 @@ func TestSecurityFuseFailClosedAndHandleCaps(t *testing.T) {
 	outHdr = *(*fuseOutHeader)(unsafe.Pointer(&buf[0]))
 	if outHdr.Unique != 9999 || outHdr.Error != -int32(unix.EMFILE) {
 		t.Fatalf("expected -EMFILE on handle cap breach, got unique=%d err=%d", outHdr.Unique, outHdr.Error)
+	}
+}
+
+func TestSecurityPerPodHandleAndByteCaps(t *testing.T) {
+	dir := t.TempDir()
+	srv := newTestServer(t, dir, filepath.Join(dir, "cgroup"), filepath.Join(dir, "proc"), ViewScopeContainer)
+	podKey := "12345678-1234-1234-1234-123456789abc"
+
+	// Nested containers under the same Pod share maxHandlesPerPod (1024),
+	// even though each individual cgroup stays within maxHandlesPerCgroup (512).
+	for c := range 2 {
+		cg := "/kubepods/pod" + podKey + "/ctr-" + strconv.Itoa(c)
+		for range maxHandlesPerCgroup {
+			if !srv.acquireQuota(cg, podKey) {
+				t.Fatalf("unexpected quota rejection for ctr=%d", c)
+			}
+		}
+	}
+	if srv.acquireQuota("/kubepods/pod"+podKey+"/ctr-2", podKey) {
+		t.Fatal("third nested container in same pod exceeded maxHandlesPerPod without rejection")
+	}
+	// Another pod is unaffected.
+	if !srv.acquireQuota("/kubepods/pod-other/ctr-0", "other-pod-uid") {
+		t.Fatal("independent pod was blocked by sibling pod's handle cap")
+	}
+
+	// Per-Pod pinned data byte cap enforces maxBytesPerPod and releases cleanly.
+	if !srv.adjustPodBytes(podKey, maxBytesPerPod) {
+		t.Fatal("expected exact maxBytesPerPod allocation to succeed")
+	}
+	if srv.adjustPodBytes(podKey, 1) {
+		t.Fatal("expected allocation exceeding maxBytesPerPod to fail")
+	}
+	srv.releaseQuota("/kubepods/pod"+podKey+"/ctr-0", podKey, maxBytesPerPod)
+	if !srv.adjustPodBytes(podKey, 4096) {
+		t.Fatal("expected byte quota to be reclaimed after releaseQuota")
+	}
+}
+
+func TestSecurityDispatchSafePanicRecovery(t *testing.T) {
+	dir := t.TempDir()
+	srv := newTestServer(t, dir, filepath.Join(dir, "cgroup"), filepath.Join(dir, "proc"), ViewScopeContainer)
+	sv, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_DGRAM, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = unix.Close(sv[0])
+		_ = unix.Close(sv[1])
+	}()
+	srv.fuseFD = sv[0]
+	// Force a nil-pointer panic inside dispatch (handleLookup on nodeCtrRoot
+	// dereferences s.slab for a valid c-<16hex> container key), and restore
+	// srv.slab before t.Cleanup runs.
+	savedSlab := srv.slab
+	srv.slab = nil
+	defer func() { srv.slab = savedSlab }()
+
+	const key = "c-0123456789abcdef\x00"
+	hdr := fuseInHeader{
+		Len:    uint32(unsafe.Sizeof(fuseInHeader{})) + uint32(len(key)),
+		Opcode: fuseOpLookup,
+		Unique: 777,
+		NodeID: nodeCtrRoot,
+	}
+	pkt := make([]byte, unsafe.Sizeof(hdr)+uintptr(len(key)))
+	copy(pkt, unsafe.Slice((*byte)(unsafe.Pointer(&hdr)), unsafe.Sizeof(hdr)))
+	copy(pkt[unsafe.Sizeof(hdr):], key)
+
+	var scratch [8192]byte
+	srv.dispatchSafe(pkt, &scratch)
+
+	if srv.panicRecovered.Load() != 1 {
+		t.Fatalf("panicRecovered = %d, want 1", srv.panicRecovered.Load())
+	}
+	buf := make([]byte, 64)
+	n, err := unix.Read(sv[1], buf)
+	if err != nil || n < int(unsafe.Sizeof(fuseOutHeader{})) {
+		t.Fatalf("read EIO reply: n=%d err=%v", n, err)
+	}
+	out := *(*fuseOutHeader)(unsafe.Pointer(&buf[0]))
+	if out.Unique != 777 || out.Error != -int32(unix.EIO) {
+		t.Fatalf("expected -EIO reply on panic recovery, got unique=%d err=%d", out.Unique, out.Error)
+	}
+}
+
+func TestSecurityHolderFDEscrow(t *testing.T) {
+	sockPath := filepath.Join(t.TempDir(), holderSockName)
+	ln, err := listenHandoff(sockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		done <- serveHolderLoop(ln, sockPath)
+	}()
+
+	if !PingHolder(sockPath) {
+		t.Fatal("PingHolder returned false")
+	}
+	if _, err := RequestFDFromHolder(sockPath); err == nil {
+		t.Fatal("expected error when no FD stored yet")
+	}
+
+	var pipeFDs [2]int
+	if err := unix.Pipe2(pipeFDs[:], unix.O_CLOEXEC); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = unix.Close(pipeFDs[1]) }()
+
+	if err := StoreFDInHolder(sockPath, pipeFDs[0]); err != nil {
+		t.Fatalf("StoreFDInHolder: %v", err)
+	}
+	// Simulate --serve-fuse crashing and closing its own FD.
+	_ = unix.Close(pipeFDs[0])
+
+	// Reclaim the escrowed FD from the holder and verify it still receives bytes.
+	reclaimed, err := RequestFDFromHolder(sockPath)
+	if err != nil {
+		t.Fatalf("RequestFDFromHolder: %v", err)
+	}
+	defer func() { _ = unix.Close(reclaimed) }()
+
+	if _, err := unix.Write(pipeFDs[1], []byte("alive")); err != nil {
+		t.Fatalf("write to pipe after server close: %v", err)
+	}
+	buf := make([]byte, 16)
+	n, err := unix.Read(reclaimed, buf)
+	if err != nil || string(buf[:n]) != "alive" {
+		t.Fatalf("read from reclaimed fd = (%q, %v), want (\"alive\", nil)", string(buf[:n]), err)
+	}
+
+	if err := ClearFDInHolder(sockPath); err != nil {
+		t.Fatalf("ClearFDInHolder: %v", err)
+	}
+	if _, err := RequestFDFromHolder(sockPath); err == nil {
+		t.Fatal("expected error after ClearFDInHolder")
+	}
+	if err := ShutdownHolder(sockPath); err != nil {
+		t.Fatalf("ShutdownHolder: %v", err)
+	}
+	_ = ln.Close()
+	if err := <-done; err != nil {
+		t.Fatalf("serveHolderLoop: %v", err)
+	}
+}
+
+func TestSecurityLoadavgNSpidTranslation(t *testing.T) {
+	dir := t.TempDir()
+	procRoot := filepath.Join(dir, "proc")
+	cgRoot := filepath.Join(dir, "cgroup")
+	ctrRel := "/kubepods.slice/kubepods-pod12345678_1234_1234_1234_123456789abc.slice/cri-containerd-nspid.scope"
+	if err := os.MkdirAll(filepath.Join(cgRoot, ctrRel), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cgRoot, ctrRel, "pids.current"), []byte("3\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Host PID 41234 has container-local NSpid 17.
+	if err := os.MkdirAll(filepath.Join(procRoot, "41234"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(procRoot, "41234", "cgroup"), []byte("0::"+ctrRel+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(procRoot, "41234", "status"), []byte("Name:\tapp\nNSpid:\t41234\t17\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Host PID 41235 has no inner NSpid (host PID ns) -> must fall back to 1.
+	if err := os.MkdirAll(filepath.Join(procRoot, "41235"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(procRoot, "41235", "cgroup"), []byte("0::"+ctrRel+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(procRoot, "41235", "status"), []byte("Name:\thost\nNSpid:\t41235\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := newTestServer(t, dir, cgRoot, procRoot, ViewScopeContainer)
+	srv.loadTracker = nil
+
+	out, errno := srv.renderNodeForPID(nodeLoadavg, 41234)
+	if errno != 0 {
+		t.Fatalf("nodeLoadavg errno = %d", errno)
+	}
+	fields := strings.Fields(string(out))
+	if len(fields) != 5 || fields[4] != "17" {
+		t.Fatalf("loadavg = %q, want last_pid=17 (never host pid 41234)", string(out))
+	}
+
+	outFallback, errno := srv.renderNodeForPID(nodeLoadavg, 41235)
+	if errno != 0 {
+		t.Fatalf("nodeLoadavg fallback errno = %d", errno)
+	}
+	fields = strings.Fields(string(outFallback))
+	if len(fields) != 5 || fields[4] != "1" {
+		t.Fatalf("loadavg fallback = %q, want last_pid=1", string(outFallback))
 	}
 }

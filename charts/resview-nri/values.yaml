@@ -65,6 +65,9 @@ tolerations:
   - operator: Exists
 affinity: {}
 
+# Soft Go runtime memory limit passed via GOMEMLIMIT to the daemon and FUSE server.
+goMemLimit: 96MiB
+
 resources:
   requests:
     cpu: 10m

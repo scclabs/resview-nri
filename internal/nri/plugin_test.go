@@ -43,6 +43,7 @@ func newTestPlugin(t testing.TB) (*Plugin, *fusefs.SlabReader) {
 		RuntimeRoot: root,
 		HookPath:    "/opt/resview-nri/bin/resview-nri",
 		Policy:      PolicyConfig{DefaultScope: fusefs.ViewScopeContainer},
+		HostCPUs:    16,
 		Metrics:     &PluginMetrics{},
 	}
 	if _, err := p.slab(); err != nil {
@@ -515,5 +516,21 @@ func TestHookDynamicArgsMatchesKeyAndModules(t *testing.T) {
 				t.Fatalf("hookDynamicArgs(%q, %#x) = %q %q", id, uint32(m), k, mod)
 			}
 		}
+	}
+}
+
+func TestResolveCPUOverrideCap(t *testing.T) {
+	p := &Plugin{HostCPUs: 4}
+	pod := enabledPod(testPodUID, map[string]string{
+		AnnotationCPUOverride: "9999",
+	})
+	ctr := cpuCtr("ctr-cap", "app", 100000, "")
+	if got := p.resolveCPUOverride(pod, ctr); got != 8 {
+		t.Fatalf("resolveCPUOverride(hostCPUs=4, raw=9999) = %d, want 8", got)
+	}
+
+	p.HostCPUs = 1000
+	if got := p.resolveCPUOverride(pod, ctr); got != 1024 {
+		t.Fatalf("resolveCPUOverride(hostCPUs=1000, raw=9999) = %d, want 1024", got)
 	}
 }

@@ -32,6 +32,11 @@ func RunDetachedFuse(string, string, bool, FuseOptions, func(string, ...any)) er
 	return errFuseLinuxOnly
 }
 
+// RunFuseHolder is Linux-only.
+func RunFuseHolder(string, func(string, ...any)) error {
+	return errFuseLinuxOnly
+}
+
 // EnsureSharedDir is Linux-only.
 func EnsureSharedDir(string) error {
 	return errors.New("resview-nri is supported on Linux only")
