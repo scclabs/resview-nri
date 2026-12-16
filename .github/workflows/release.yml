@@ -12,7 +12,35 @@ env:
   CHART_REPOSITORY: oci://ghcr.io/scclabs/charts
 
 jobs:
+  verify:
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Vet
+        run: |
+          go vet ./...
+          GOOS=linux GOARCH=amd64 go vet ./...
+
+      - name: Unit tests
+        run: go test -race ./...
+
+      - name: Helm lint
+        run: |
+          helm lint charts/resview-nri
+          helm template resview-nri charts/resview-nri >/dev/null
+          helm template resview-nri charts/resview-nri --set admissionPolicy.enabled=true --set metrics.addr=":9402" --set metrics.serviceMonitor.enabled=true >/dev/null
+
   image:
+    needs: verify
     permissions:
       contents: read
       packages: write

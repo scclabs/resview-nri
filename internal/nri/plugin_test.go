@@ -121,12 +121,38 @@ func TestPluginCreateUpdateAndRemove(t *testing.T) {
 		t.Fatalf("after update: %+v", sr2)
 	}
 
-	// Clearing the limit falls back to "unknown" (FUSE derives it from the cgroup).
-	if _, err := p.UpdateContainer(ctx, pod, ctr, &api.LinuxResources{Cpu: &api.LinuxCPU{}}); err != nil {
+	// Memory-only resize (CRI sends an empty LinuxCPU struct) must preserve the
+	// existing slab CPULimit and CPUSet rather than wiping them.
+	if _, err := p.UpdateContainer(ctx, pod, ctr, &api.LinuxResources{
+		Memory: &api.LinuxMemory{Limit: api.Int64(8 << 30)},
+		Cpu:    &api.LinuxCPU{},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if srMem, _ := r.LookupContainer("ctr-app"); srMem.Rec.CPULimit != 1 || !slices.Equal(srMem.Rec.CPUSet, []int{2}) {
+		t.Fatalf("memory-only resize clobbered CPU record: %+v", srMem.Rec)
+	}
+
+	// Partial CPU update (Quota only, omitting Period and Cpus) merges Period
+	// and Cpus from ctr.Linux.Resources.Cpu.
+	if _, err := p.UpdateContainer(ctx, pod, ctr, &api.LinuxResources{
+		Cpu: &api.LinuxCPU{Quota: api.Int64(400000)},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if srPart, _ := r.LookupContainer("ctr-app"); srPart.Rec.CPULimit != 4 || !slices.Equal(srPart.Rec.CPUSet, []int{2, 3, 4, 5}) {
+		t.Fatalf("partial CPU update failed to merge ctr fields: %+v", srPart.Rec)
+	}
+
+	// Explicit negative Quota (-1) removes the CPU quota on a non-cpuset container.
+	ctrQuotaOnly := cpuCtr("ctr-app", "app", 200000, "")
+	if _, err := p.UpdateContainer(ctx, enabledPod(testPodUID, nil), ctrQuotaOnly, &api.LinuxResources{
+		Cpu: &api.LinuxCPU{Quota: api.Int64(-1)},
+	}); err != nil {
 		t.Fatal(err)
 	}
 	if sr3, _ := r.LookupContainer("ctr-app"); sr3.Rec.CPULimit != 0 {
-		t.Fatalf("cleared limit = %d, want 0", sr3.Rec.CPULimit)
+		t.Fatalf("explicit negative quota limit = %d, want 0", sr3.Rec.CPULimit)
 	}
 
 	// Update for an unknown container is a no-op.
@@ -143,7 +169,7 @@ func TestPluginCreateUpdateAndRemove(t *testing.T) {
 	if _, ok := r.LookupContainer("ctr-app"); ok {
 		t.Fatal("container still registered after RemoveContainer")
 	}
-	if p.Metrics.CreateContainer.Load() != 1 || p.Metrics.UpdateContainer.Load() != 3 || p.Metrics.RemoveContainer.Load() != 1 {
+	if p.Metrics.CreateContainer.Load() != 1 || p.Metrics.UpdateContainer.Load() != 5 || p.Metrics.RemoveContainer.Load() != 1 {
 		t.Fatalf("metrics: %+v", p.Metrics)
 	}
 }
@@ -532,5 +558,72 @@ func TestResolveCPUOverrideCap(t *testing.T) {
 	p.HostCPUs = 1000
 	if got := p.resolveCPUOverride(pod, ctr); got != 1024 {
 		t.Fatalf("resolveCPUOverride(hostCPUs=1000, raw=9999) = %d, want 1024", got)
+	}
+}
+
+func TestPluginSynchronizeOverlayMountinfoFallback(t *testing.T) {
+	p, r := newTestPlugin(t)
+	procRoot := t.TempDir()
+	p.procRoot = procRoot
+
+	upperRoot := "/var/lib/kubelet/pods/" + testPodUID + "/volumes/kubernetes.io~csi/pvc-root/mount/upper"
+	upperDocker := "/var/lib/kubelet/pods/" + testPodUID + "/volumes/kubernetes.io~csi/pvc-docker/mount/upper"
+	otherPodUpper := "/var/lib/kubelet/pods/" + testPodUID2 + "/volumes/kubernetes.io~csi/pvc-other/mount/upper"
+	escapeUpper := "/var/lib/kubelet/pods/" + testPodUID + "/volumes/../../escape/upper"
+
+	mountinfo := strings.Join([]string{
+		"501 480 0:120 / / rw,relatime shared:210 - overlay overlay rw,lowerdir=/var/lib/containerd/l1,upperdir=" + upperRoot + ",workdir=/tmp/w1",
+		"502 501 0:121 / /var/lib/docker rw,relatime - overlay overlay rw,lowerdir=/l2,upperdir=" + upperDocker + ",workdir=/tmp/w2",
+		"503 501 0:122 / /mnt/other rw - overlay overlay rw,lowerdir=/l3,upperdir=" + otherPodUpper + ",workdir=/tmp/w3",
+		"504 501 0:123 / /mnt/escape rw - overlay overlay rw,lowerdir=/l4,upperdir=" + escapeUpper + ",workdir=/tmp/w4",
+		"505 501 0:124 / /proc rw - proc proc rw",
+	}, "\n") + "\n"
+
+	if err := os.MkdirAll(filepath.Join(procRoot, "4242"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(procRoot, "4242", "mountinfo"), []byte(mountinfo), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	p.BlockCfg = BlockConfig{PriorityMounts: []string{"/var/lib/docker"}}
+	p.discoverBlockDevs = func(mounts []*api.Mount, _ []*api.LinuxDevice, cfg BlockConfig) []fusefs.BlockDevice {
+		if len(mounts) == 0 {
+			return nil
+		}
+		var out []fusefs.BlockDevice
+		for i, m := range mounts {
+			switch m.Source {
+			case upperRoot:
+				out = append(out, fusefs.BlockDevice{Name: fusefs.VirtualDiskName("vd", i), Major: 252, Minor: 16, Exclusive: true})
+			case upperDocker:
+				out = append(out, fusefs.BlockDevice{Name: fusefs.VirtualDiskName("vd", i), Major: 252, Minor: 32, Exclusive: true})
+			default:
+				t.Errorf("unexpected synthetic mount passed to discovery: %+v", m)
+			}
+			if isIgnoredMountDest(m.Destination) {
+				t.Errorf("synthetic mount destination %q would be skipped by isIgnoredMountDest", m.Destination)
+			}
+		}
+		_ = cfg
+		return out
+	}
+
+	pod := enabledPod(testPodUID, nil)
+	pod.Id = "sb-stripped"
+	ctr := cpuCtr("ctr-stripped", "devbox", 200000, "")
+	ctr.PodSandboxId = "sb-stripped"
+	ctr.Pid = 4242
+	ctr.Mounts = nil // simulating raw PVC mounts stripped by 10-overlay-nri / 20-docker-nri
+
+	if _, err := p.Synchronize(context.Background(), []*api.PodSandbox{pod}, []*api.Container{ctr}); err != nil {
+		t.Fatal(err)
+	}
+	sr, ok := r.LookupContainer("ctr-stripped")
+	if !ok {
+		t.Fatal("ctr-stripped not registered by Synchronize")
+	}
+	if len(sr.Rec.BlockDevices) != 2 || sr.Rec.BlockDevices[0].Major != 252 || sr.Rec.BlockDevices[0].Minor != 16 || sr.Rec.BlockDevices[1].Minor != 32 {
+		t.Fatalf("expected 2 recovered overlay block devices, got %+v", sr.Rec.BlockDevices)
 	}
 }

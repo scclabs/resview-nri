@@ -71,8 +71,9 @@ const (
 
 	maxFuseLogBytes = 10 * 1024 * 1024 // 10 MiB
 
-	defaultFuseMemLimitBytes = 96 << 20        // 96 MiB Go soft memory limit for --serve-fuse
-	defaultCgroupMemMaxBytes = 128 * 1024 * 1024 // 128 MiB hard cgroup memory.max for resview-fused
+	defaultFuseMemLimitBytes = 96 << 20          // 96 MiB Go soft memory limit for --serve-fuse
+	defaultCgroupMemLowBytes = 16 << 20          // 16 MiB cgroup memory.low protection for resview-fused
+	defaultCgroupMemMaxBytes = 256 * 1024 * 1024 // 256 MiB hard cgroup memory.max (headroom for two 96 MiB processes during takeover)
 
 	hostMeminfoTTL = 5 * time.Second
 	hostCPUInfoTTL = 10 * time.Second
@@ -216,12 +217,13 @@ type Server struct {
 	procRoot     string // defaults to "/proc" when empty; overridden in unit tests
 	capsDropped  bool
 
-	fuseFD    int
-	stopPipeR int
-	stopPipeW int
-	loopDone  chan struct{}
-	stopOnce  sync.Once
-	workerWG  sync.WaitGroup
+	fuseFD       int
+	stopPipeR    int
+	stopPipeW    int
+	loopDone     chan struct{}
+	expectedStop atomic.Bool
+	stopOnce     sync.Once
+	workerWG     sync.WaitGroup
 
 	fhSeq      atomic.Uint64
 	handles    [handleShards]handleShard
@@ -328,19 +330,34 @@ func EnsureFuseDaemon(selfBin, runtimeRoot, version string, opts FuseOptions, lo
 	opts = normalizeFuseOptions(opts)
 	fuseDir := filepath.Join(runtimeRoot, "fuse")
 	handoffSock := filepath.Join(runtimeRoot, "handoff.sock")
+	holderSock := filepath.Join(runtimeRoot, holderSockName)
 
 	runningVer, alive := PingHandoff(handoffSock)
+	mountHealthy := false
 	var oldPID int
 	if alive {
-		st, err := QueryStatus(handoffSock)
-		if err == nil && st != nil {
-			oldPID = st.PID
-			if StatusMatchesConfig(st, version, opts) {
-				if _, statErr := os.Stat(filepath.Join(fuseDir, "meminfo")); statErr == nil {
+		mountHealthy = IsFuseMountHealthy(fuseDir)
+		if mountHealthy {
+			st, err := QueryStatus(handoffSock)
+			if err == nil && st != nil {
+				oldPID = st.PID
+				if StatusMatchesConfig(st, version, opts) {
+					ensureHolderEscrowed(selfBin, runtimeRoot, handoffSock, holderSock, logf)
 					logf("Detached FUSE server already healthy mount=%s version=%s workers=%d scope=%s loadAvg=%v",
 						fuseDir, runningVer, st.Workers, st.DefaultScope, st.LoadAvgEnabled)
 					return nil
 				}
+			}
+		} else {
+			logf("Detached FUSE server alive at %s but mount %s is unhealthy; shutting down stale server for fresh mount",
+				handoffSock, fuseDir)
+			if err := RequestShutdown(handoffSock); err != nil {
+				logf("warning: shutdown stale FUSE server on %s: %v", handoffSock, err)
+				_ = os.Remove(handoffSock)
+			}
+			_ = ClearFDInHolder(holderSock)
+			if isMountPoint(fuseDir) {
+				_ = unix.Unmount(fuseDir, unix.MNT_DETACH)
 			}
 		}
 	}
@@ -351,9 +368,9 @@ func EnsureFuseDaemon(selfBin, runtimeRoot, version string, opts FuseOptions, lo
 		logf("warning: FUSE FD holder unavailable (%v); continuing without crash escrow", err)
 	}
 
-	// A same-version server whose options changed (e.g. scope/workers/loadavg)
-	// or whose mount was lazily detached is replaced via live takeover too.
-	takeover := alive
+	// Only perform live SCM_RIGHTS takeover when the running server's mount and
+	// FUSE meminfo probe are both healthy; otherwise spawn fresh for mountFreshFuse.
+	takeover := alive && mountHealthy
 	if takeover {
 		if runningVer == version {
 			logf("Reconfiguring detached FUSE server via live fd takeover version=%s workers=%d scope=%s loadAvg=%v",
@@ -398,13 +415,63 @@ func EnsureFuseDaemon(selfBin, runtimeRoot, version string, opts FuseOptions, lo
 	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
 		if st, err := QueryStatus(handoffSock); err == nil && StatusMatchesConfig(st, version, opts) && (!takeover || oldPID == 0 || st.PID != oldPID) {
-			if _, statErr := os.Stat(filepath.Join(fuseDir, "meminfo")); statErr == nil {
+			if IsFuseMountHealthy(fuseDir) {
+				ensureHolderEscrowed(selfBin, runtimeRoot, handoffSock, holderSock, logf)
 				return nil
 			}
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
 	return fmt.Errorf("timed out waiting for detached FUSE server at %s (check %s)", fuseDir, logPath)
+}
+
+func ensureHolderEscrowed(selfBin, runtimeRoot, handoffSock, holderSock string, logf func(string, ...any)) {
+	if err := EnsureFuseHolder(selfBin, runtimeRoot, logf); err != nil {
+		logf("warning: FUSE FD holder unavailable (%v); continuing without crash escrow", err)
+		return
+	}
+	if HolderHasFD(holderSock) {
+		return
+	}
+	if err := RequestEscrow(handoffSock); err != nil {
+		logf("warning: failed to re-escrow /dev/fuse fd in holder: %v", err)
+		return
+	}
+	logf("Escrowed live /dev/fuse fd into FUSE FD holder sock=%s", holderSock)
+}
+
+// IsFuseMountHealthy verifies that fuseDir is an active mountpoint in
+// /proc/self/mountinfo AND that stat(fuseDir+"/meminfo") succeeds without
+// ENOENT or ENOTCONN.
+func IsFuseMountHealthy(fuseDir string) bool {
+	if !isMountPoint(fuseDir) {
+		return false
+	}
+	var st unix.Stat_t
+	return unix.Stat(filepath.Join(fuseDir, "meminfo"), &st) == nil
+}
+
+// RequestEscrow asks a live --serve-fuse server at sockPath to duplicate its
+// active /dev/fuse file descriptor into the detached --hold-fuse-fd holder.
+func RequestEscrow(sockPath string) error {
+	conn, err := net.DialTimeout("unix", sockPath, 2*time.Second)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = conn.Close() }()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	if _, err := conn.Write([]byte("ESCROW\n")); err != nil {
+		return err
+	}
+	buf := make([]byte, 64)
+	n, err := conn.Read(buf)
+	if err != nil {
+		return err
+	}
+	if !strings.HasPrefix(strings.TrimSpace(string(buf[:n])), "OK") {
+		return fmt.Errorf("unexpected escrow reply %q", string(buf[:n]))
+	}
+	return nil
 }
 
 // PingHandoff probes sockPath with PING and returns the running server version.
@@ -643,10 +710,15 @@ func RunDetachedFuse(runtimeRoot, version string, takeover bool, opts FuseOption
 		return fmt.Errorf("set O_NONBLOCK on fuse fd: %w", err)
 	}
 	srv.fuseFD = fd
+	defer func() {
+		if srv.fuseFD >= 0 {
+			_ = unix.Close(srv.fuseFD)
+			srv.fuseFD = -1
+		}
+	}()
 
 	var pipeFDs [2]int
 	if err := unix.Pipe2(pipeFDs[:], unix.O_CLOEXEC|unix.O_NONBLOCK); err != nil {
-		_ = unix.Close(fd)
 		return fmt.Errorf("create wakeup pipe: %w", err)
 	}
 	srv.stopPipeR = pipeFDs[0]
@@ -668,7 +740,6 @@ func RunDetachedFuse(runtimeRoot, version string, takeover bool, opts FuseOption
 	ln, err := listenHandoff(handoffSock)
 	if err != nil {
 		srv.stopLoop()
-		_ = unix.Close(fd)
 		return err
 	}
 	defer func() { _ = ln.Close() }()
@@ -684,23 +755,51 @@ func RunDetachedFuse(runtimeRoot, version string, takeover bool, opts FuseOption
 	wrappedLogf("FUSE server ready mount=%s version=%s takeover=%v workers=%d scope=%s loadAvg=%v capsDropped=%v hostCPUs=%d pid=%d",
 		fuseDir, version, takeover, opts.Workers, opts.DefaultScope, !opts.DisableLoadAvg, srv.capsDropped, srv.hostCPUs, os.Getpid())
 
-	// Accept PING, STATUS, TAKEOVER, and SHUTDOWN commands on handoff.sock.
+	return srv.serveHandoffLoop(ln, holderSock)
+}
+
+func (s *Server) serveHandoffLoop(ln *net.UnixListener, holderSock string) error {
+	var unexpectedExit atomic.Bool
+	watchDone := make(chan struct{})
+	defer close(watchDone)
+	go func() {
+		select {
+		case <-s.loopDone:
+			if !s.expectedStop.Load() {
+				unexpectedExit.Store(true)
+				s.logf("FUSE worker loop exited unexpectedly; removing handoff socket and terminating pid=%d", os.Getpid())
+				if s.HandoffSock != "" {
+					_ = os.Remove(s.HandoffSock)
+				}
+				if holderSock != "" {
+					_ = ClearFDInHolder(holderSock)
+				}
+				_ = ln.Close()
+			}
+		case <-watchDone:
+		}
+	}()
+
+	// Accept PING, STATUS, ESCROW, TAKEOVER, and SHUTDOWN commands on handoff.sock.
 	for {
 		conn, acceptErr := ln.Accept()
 		if acceptErr != nil {
 			if errors.Is(acceptErr, net.ErrClosed) {
-				srv.stopLoop()
+				s.stopLoop()
+				if unexpectedExit.Load() {
+					return errors.New("FUSE worker loop exited unexpectedly")
+				}
 				return nil
 			}
 			continue
 		}
-		switch srv.handleHandoffConn(conn) {
+		switch s.handleHandoffConn(conn) {
 		case handoffTakeover:
 			// Handed off to newer binary; exit without unmounting fuseDir!
-			wrappedLogf("FUSE fd handed off cleanly; exiting old server pid=%d", os.Getpid())
+			s.logf("FUSE fd handed off cleanly; exiting old server pid=%d", os.Getpid())
 			return nil
 		case handoffShutdown:
-			wrappedLogf("FUSE server shut down cleanly pid=%d", os.Getpid())
+			s.logf("FUSE server shut down cleanly pid=%d", os.Getpid())
 			return nil
 		}
 	}
@@ -767,12 +866,52 @@ func requestFDFromOldServer(sockPath string) (int, error) {
 	for _, m := range msgs {
 		fds, err := unix.ParseUnixRights(&m)
 		if err == nil && len(fds) > 0 {
+			for _, extra := range fds[1:] {
+				_ = unix.Close(extra)
+			}
 			unix.CloseOnExec(fds[0])
 			_, _ = uconn.Write([]byte("ACK\n"))
+			if err := validateFuseFD(fds[0]); err != nil {
+				_ = unix.Close(fds[0])
+				return -1, err
+			}
 			return fds[0], nil
 		}
 	}
 	return -1, errors.New("no fuse fd received in SCM_RIGHTS")
+}
+
+func validateFuseFD(fd int) error {
+	if fd < 0 {
+		return unix.EBADF
+	}
+	pfds := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
+	for {
+		_, err := unix.Poll(pfds, 0)
+		if errors.Is(err, unix.EINTR) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		break
+	}
+	if pfds[0].Revents&(unix.POLLERR|unix.POLLHUP|unix.POLLNVAL) != 0 {
+		return fmt.Errorf("fuse fd unhealthy (poll revents=0x%x)", pfds[0].Revents)
+	}
+	return nil
+}
+
+func (s *Server) hasExitedUnexpectedly() bool {
+	if s.expectedStop.Load() {
+		return false
+	}
+	select {
+	case <-s.loopDone:
+		return true
+	default:
+		return false
+	}
 }
 
 func verifyPeerUID(uconn *net.UnixConn, expectedUID uint32) bool {
@@ -805,18 +944,48 @@ func (s *Server) handleHandoffConn(conn net.Conn) handoffAction {
 	cmd := strings.TrimSpace(string(buf[:n]))
 	switch cmd {
 	case "PING":
+		if s.hasExitedUnexpectedly() {
+			return handoffContinue
+		}
 		_, _ = fmt.Fprintf(conn, "PONG %s\n", s.Version)
 		return handoffContinue
 	case "STATUS":
+		if s.hasExitedUnexpectedly() {
+			return handoffContinue
+		}
 		st := s.buildStatus()
 		if raw, err := json.Marshal(st); err == nil {
 			_, _ = conn.Write(append(raw, '\n'))
 		}
 		return handoffContinue
+	case "ESCROW":
+		if s.hasExitedUnexpectedly() || s.fuseFD < 0 || s.HandoffSock == "" {
+			_, _ = conn.Write([]byte("ERR unavailable\n"))
+			return handoffContinue
+		}
+		if err := validateFuseFD(s.fuseFD); err != nil {
+			_, _ = fmt.Fprintf(conn, "ERR %v\n", err)
+			return handoffContinue
+		}
+		holderSock := filepath.Join(filepath.Dir(s.HandoffSock), holderSockName)
+		if err := StoreFDInHolder(holderSock, s.fuseFD); err != nil {
+			s.logf("failed to re-escrow fuse fd in holder: %v", err)
+			_, _ = fmt.Fprintf(conn, "ERR %v\n", err)
+			return handoffContinue
+		}
+		_, _ = conn.Write([]byte("OK\n"))
+		return handoffContinue
 	case "TAKEOVER":
+		if s.hasExitedUnexpectedly() || validateFuseFD(s.fuseFD) != nil {
+			_, _ = conn.Write([]byte("ERR dead fuse fd\n"))
+			return handoffContinue
+		}
 		// Stop all worker goroutines and the loadavg tracker cleanly BEFORE sending
 		// fuseFD so no request is ever raced between old and new processes.
 		s.stopLoop()
+		if s.HandoffSock != "" {
+			_ = os.Remove(s.HandoffSock)
+		}
 		rights := unix.UnixRights(s.fuseFD)
 		if _, _, err := uconn.WriteMsgUnix([]byte("OK\n"), rights, nil); err != nil {
 			s.logf("failed to send fuse fd during takeover: %v", err)
@@ -899,6 +1068,7 @@ func (s *Server) buildStatus() ServerStatus {
 }
 
 func (s *Server) stopLoop() {
+	s.expectedStop.Store(true)
 	s.stopOnce.Do(func() {
 		if s.stopPipeW >= 0 {
 			_ = unix.Close(s.stopPipeW)
@@ -1144,13 +1314,21 @@ func setnsByPath(nsPath string, nsType int) error {
 }
 
 func moveToHostCgroup(cgroupRoot, name string) {
+	moveToHostCgroupWithLimit(cgroupRoot, name, defaultCgroupMemLowBytes, defaultCgroupMemMaxBytes)
+}
+
+func moveToHostCgroupWithLimit(cgroupRoot, name string, memLowBytes, memMaxBytes int64) {
 	dir := filepath.Join(cgroupRoot, name)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return
 	}
 	_ = os.WriteFile(filepath.Join(dir, "cgroup.procs"), []byte(strconv.Itoa(os.Getpid())+"\n"), 0o644)
-	_ = os.WriteFile(filepath.Join(dir, "memory.low"), []byte("16777216\n"), 0o644)
-	_ = os.WriteFile(filepath.Join(dir, "memory.max"), []byte(strconv.FormatInt(defaultCgroupMemMaxBytes, 10)+"\n"), 0o644)
+	if memLowBytes > 0 {
+		_ = os.WriteFile(filepath.Join(dir, "memory.low"), []byte(strconv.FormatInt(memLowBytes, 10)+"\n"), 0o644)
+	}
+	if memMaxBytes > 0 {
+		_ = os.WriteFile(filepath.Join(dir, "memory.max"), []byte(strconv.FormatInt(memMaxBytes, 10)+"\n"), 0o644)
+	}
 }
 
 // EnsureSharedDir turns dir into an MS_SHARED mount point so child mounts
@@ -1170,15 +1348,38 @@ func EnsureSharedDir(dir string) error {
 	return nil
 }
 
+func canonicalizeMountTarget(target string) string {
+	clean := filepath.Clean(target)
+	if resolved, err := filepath.EvalSymlinks(clean); err == nil {
+		return filepath.Clean(resolved)
+	}
+	parent := filepath.Dir(clean)
+	if parent != clean {
+		if resolvedParent, err := filepath.EvalSymlinks(parent); err == nil {
+			return filepath.Join(resolvedParent, filepath.Base(clean))
+		}
+	}
+	return clean
+}
+
 func isMountPoint(target string) bool {
 	raw, err := os.ReadFile("/proc/self/mountinfo")
 	if err != nil {
 		return false
 	}
+	return isMountPointInMountinfo(target, raw)
+}
+
+func isMountPointInMountinfo(target string, raw []byte) bool {
 	clean := filepath.Clean(target)
+	canonical := canonicalizeMountTarget(clean)
 	for line := range strings.SplitSeq(string(raw), "\n") {
 		fields := strings.Fields(line)
-		if len(fields) >= 5 && fields[4] == clean {
+		if len(fields) < 5 {
+			continue
+		}
+		mp := filepath.Clean(UnescapeMountinfoField(fields[4]))
+		if mp == canonical || mp == clean {
 			return true
 		}
 	}

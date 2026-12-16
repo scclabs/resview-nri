@@ -35,8 +35,11 @@ import (
 )
 
 const (
-	holderSockName        = "holder.sock"
-	defaultHolderMemLimit = 16 << 20 // 16 MiB
+	holderSockName                 = HolderSockName
+	holderCgroupName               = "resview-fuse-holder"
+	defaultHolderMemLimit          = 16 << 20        // 16 MiB Go soft memory limit
+	defaultHolderCgroupMemLowBytes = 8 * 1024 * 1024 // 8 MiB cgroup memory.low protection
+	defaultHolderCgroupMemMaxBytes = 32 << 20        // 32 MiB hard cgroup memory.max
 )
 
 // RunFuseHolder runs a minimal detached process that holds an escrowed duplicate
@@ -49,9 +52,9 @@ func RunFuseHolder(runtimeRoot string, logf func(string, ...any)) error {
 	if logf == nil {
 		logf = func(string, ...any) {}
 	}
-	if os.Getenv("GOMEMLIMIT") == "" {
-		debug.SetMemoryLimit(defaultHolderMemLimit)
-	}
+	// Always override any GOMEMLIMIT inherited from the DaemonSet container so
+	// the lightweight FD holder stays well under its dedicated 32 MiB cgroup cap.
+	debug.SetMemoryLimit(defaultHolderMemLimit)
 
 	runtime.LockOSThread()
 	if err := unix.Unshare(unix.CLONE_FS); err != nil {
@@ -65,7 +68,7 @@ func RunFuseHolder(runtimeRoot string, logf func(string, ...any)) error {
 	if err := setnsByPath("/proc/1/ns/mnt", unix.CLONE_NEWNS); err != nil {
 		return fmt.Errorf("holder setns host mntns: %w", err)
 	}
-	moveToHostCgroup("/sys/fs/cgroup", "resview-fused")
+	moveToHostCgroupWithLimit("/sys/fs/cgroup", holderCgroupName, defaultHolderCgroupMemLowBytes, defaultHolderCgroupMemMaxBytes)
 	if err := EnsureSharedDir(runtimeRoot); err != nil {
 		return err
 	}
@@ -147,6 +150,18 @@ func handleHolderConn(conn net.Conn, sockPath string, heldFD *int) (shutdown boo
 		closeRecvFDs(-1)
 		_, _ = conn.Write([]byte("PONG\n"))
 		return false
+	case "HAS_FD":
+		closeRecvFDs(-1)
+		if *heldFD >= 0 && validateFuseFD(*heldFD) == nil {
+			_, _ = conn.Write([]byte("YES\n"))
+		} else {
+			if *heldFD >= 0 {
+				_ = unix.Close(*heldFD)
+				*heldFD = -1
+			}
+			_, _ = conn.Write([]byte("NO\n"))
+		}
+		return false
 	case "STORE":
 		if len(recvFDs) == 0 {
 			_, _ = conn.Write([]byte("ERR no fd\n"))
@@ -155,6 +170,11 @@ func handleHolderConn(conn net.Conn, sockPath string, heldFD *int) (shutdown boo
 		fd := recvFDs[0]
 		unix.CloseOnExec(fd)
 		closeRecvFDs(0)
+		if err := validateFuseFD(fd); err != nil {
+			_ = unix.Close(fd)
+			_, _ = fmt.Fprintf(conn, "ERR %v\n", err)
+			return false
+		}
 		if *heldFD >= 0 {
 			_ = unix.Close(*heldFD)
 		}
@@ -164,6 +184,12 @@ func handleHolderConn(conn net.Conn, sockPath string, heldFD *int) (shutdown boo
 	case "GET":
 		closeRecvFDs(-1)
 		if *heldFD < 0 {
+			_, _ = conn.Write([]byte("NONE\n"))
+			return false
+		}
+		if err := validateFuseFD(*heldFD); err != nil {
+			_ = unix.Close(*heldFD)
+			*heldFD = -1
 			_, _ = conn.Write([]byte("NONE\n"))
 			return false
 		}
@@ -251,6 +277,23 @@ func PingHolder(sockPath string) bool {
 	return err == nil && strings.TrimSpace(string(buf[:n])) == "PONG"
 }
 
+// HolderHasFD returns true if the FUSE FD holder is reachable on sockPath and
+// currently holds a healthy escrowed /dev/fuse file descriptor.
+func HolderHasFD(sockPath string) bool {
+	conn, err := net.DialTimeout("unix", sockPath, time.Second)
+	if err != nil {
+		return false
+	}
+	defer func() { _ = conn.Close() }()
+	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+	if _, err := conn.Write([]byte("HAS_FD\n")); err != nil {
+		return false
+	}
+	buf := make([]byte, 32)
+	n, err := conn.Read(buf)
+	return err == nil && strings.TrimSpace(string(buf[:n])) == "YES"
+}
+
 // StoreFDInHolder sends a duplicate of fd to the FUSE FD holder for escrow.
 func StoreFDInHolder(sockPath string, fd int) error {
 	conn, err := net.DialTimeout("unix", sockPath, 2*time.Second)
@@ -313,8 +356,15 @@ func RequestFDFromHolder(sockPath string) (int, error) {
 	for _, m := range msgs {
 		fds, err := unix.ParseUnixRights(&m)
 		if err == nil && len(fds) > 0 {
+			for _, extra := range fds[1:] {
+				_ = unix.Close(extra)
+			}
 			unix.CloseOnExec(fds[0])
 			_, _ = uconn.Write([]byte("ACK\n"))
+			if err := validateFuseFD(fds[0]); err != nil {
+				_ = unix.Close(fds[0])
+				return -1, err
+			}
 			return fds[0], nil
 		}
 	}

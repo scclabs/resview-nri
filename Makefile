@@ -24,3 +24,4 @@ docker-push:
 helm-lint:
 	helm lint charts/resview-nri
 	helm template resview-nri charts/resview-nri >/dev/null
+	helm template resview-nri charts/resview-nri --set admissionPolicy.enabled=true --set metrics.addr=":9402" --set metrics.serviceMonitor.enabled=true >/dev/null

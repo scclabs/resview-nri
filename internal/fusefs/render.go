@@ -1150,19 +1150,53 @@ func renderCPUInfo(hostCPUInfo []byte, numCPUs int, layout *CPUInfoLayout) []byt
 	if numCPUs > MaxVirtualCPUs {
 		numCPUs = MaxVirtualCPUs
 	}
-	need := numCPUs
+
+	var (
+		stanzas   [][2]int
+		needed    map[int]struct{}
+		byProcID  map[int][2]int
+		firstSpan [2]int
+		hasFirst  bool
+	)
 	if layout != nil {
+		needed = make(map[int]struct{}, numCPUs)
 		for _, h := range layout.HostIDs[:numCPUs] {
-			need = max(need, h+1)
+			if h >= 0 {
+				needed[h] = struct{}{}
+			}
 		}
-		need = min(need, MaxVirtualCPUs)
+		byProcID = make(map[int][2]int, len(needed))
+	} else {
+		stanzas = make([][2]int, 0, min(numCPUs, 16))
 	}
 
-	// Scan only up to the needed stanzas to avoid parsing 64-256 stanzas when
-	// a container only has a handful of CPUs.
-	stanzas := make([][2]int, 0, min(need, 16))
+	recordStanza := func(start, end, procID int) (done bool) {
+		span := [2]int{start, end}
+		if !hasFirst {
+			firstSpan = span
+			hasFirst = true
+		}
+		if layout == nil {
+			stanzas = append(stanzas, span)
+			return len(stanzas) >= numCPUs
+		}
+		if procID >= 0 {
+			if _, want := needed[procID]; want {
+				if _, exists := byProcID[procID]; !exists {
+					byProcID[procID] = span
+				}
+			}
+		}
+		return len(needed) > 0 && len(byProcID) >= len(needed)
+	}
+
+	// Scan only up to the needed stanzas (all requested HostIDs in host-topology
+	// mode, or numCPUs stanzas in virtual mode) to avoid parsing 64-256 stanzas
+	// when a container only has a handful of CPUs.
 	stanzaStart := -1
+	stanzaProcID := -1
 	hasProc := false
+	stoppedEarly := false
 	pos := 0
 	for pos < len(hostCPUInfo) {
 		nl := bytes.IndexByte(hostCPUInfo[pos:], '\n')
@@ -1178,13 +1212,12 @@ func renderCPUInfo(hostCPUInfo []byte, numCPUs int, layout *CPUInfoLayout) []byt
 		line := hostCPUInfo[lineStart:lineEnd]
 		if len(trimSpaceBytes(line)) == 0 {
 			if stanzaStart >= 0 {
-				if hasProc {
-					stanzas = append(stanzas, [2]int{stanzaStart, lineStart})
-					if len(stanzas) >= need {
-						break
-					}
+				if hasProc && recordStanza(stanzaStart, lineStart, stanzaProcID) {
+					stoppedEarly = true
+					break
 				}
 				stanzaStart = -1
+				stanzaProcID = -1
 				hasProc = false
 			}
 			continue
@@ -1195,26 +1228,29 @@ func renderCPUInfo(hostCPUInfo []byte, numCPUs int, layout *CPUInfoLayout) []byt
 		if !hasProc {
 			if colon := bytes.IndexByte(line, ':'); colon > 0 && bytes.Equal(trimSpaceBytes(line[:colon]), []byte("processor")) {
 				hasProc = true
+				if id, ok := parseInt64Bytes(trimSpaceBytes(line[colon+1:])); ok && id >= 0 && id <= math.MaxInt32 {
+					stanzaProcID = int(id)
+				}
 			}
 		}
 	}
-	if stanzaStart >= 0 && hasProc && len(stanzas) < need {
-		stanzas = append(stanzas, [2]int{stanzaStart, len(hostCPUInfo)})
+	if !stoppedEarly && stanzaStart >= 0 && hasProc {
+		_ = recordStanza(stanzaStart, len(hostCPUInfo), stanzaProcID)
 	}
-	if len(stanzas) == 0 {
+	if !hasFirst {
 		return nil
 	}
 
-	tmpl := hostCPUInfo[stanzas[0][0]:stanzas[0][1]]
+	tmpl := hostCPUInfo[firstSpan[0]:firstSpan[1]]
 	out := make([]byte, 0, numCPUs*(len(tmpl)+16))
 	for i := 0; i < numCPUs; i++ {
-		src := i
-		if layout != nil {
-			src = layout.HostIDs[i]
-		}
 		st := tmpl
-		if src >= 0 && src < len(stanzas) {
-			st = hostCPUInfo[stanzas[src][0]:stanzas[src][1]]
+		if layout != nil {
+			if span, ok := byProcID[layout.HostIDs[i]]; ok {
+				st = hostCPUInfo[span[0]:span[1]]
+			}
+		} else if i < len(stanzas) {
+			st = hostCPUInfo[stanzas[i][0]:stanzas[i][1]]
 		}
 		rem := st
 		for len(rem) > 0 {

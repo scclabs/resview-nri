@@ -54,9 +54,30 @@ blockDevices:
   # Virtual disk name prefix (lowercase letters, 1-8 chars).
   diskNamePrefix: vd
 
-# Optional Prometheus metrics listen address (e.g. ":9402"); disabled when empty.
+# Optional Prometheus metrics endpoint, Service, and Prometheus Operator ServiceMonitor.
+# Metrics are active when either metrics.enabled is true or metrics.addr is non-empty.
 metrics:
+  enabled: false
   addr: ""
+  port: 9402
+  serviceMonitor:
+    enabled: false
+    interval: 30s
+    scrapeTimeout: ""
+    labels: {}
+    honorLabels: false
+
+# Optional Kubernetes ValidatingAdmissionPolicy + Binding (K8s 1.30+) preventing
+# non-exempt users/controllers from setting or mutating resview.nri.scclabs.dev/*
+# Pod annotations.
+admissionPolicy:
+  enabled: false
+  failurePolicy: Fail
+  validationActions:
+    - Deny
+  exemptGroups:
+    - system:masters
+  exemptServiceAccounts: []
 
 priorityClassName: system-node-critical
 

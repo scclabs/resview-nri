@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"path"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -146,6 +147,10 @@ type Plugin struct {
 	// Slab is the state table writer. When nil it is opened lazily at
 	// <RuntimeRoot>/state.slab.
 	Slab *fusefs.SlabWriter
+
+	// Optional test hooks (nil/empty in production).
+	procRoot          string
+	discoverBlockDevs func([]*api.Mount, []*api.LinuxDevice, BlockConfig) []fusefs.BlockDevice
 
 	slabOnce sync.Once
 	slabErr  error
@@ -311,6 +316,15 @@ func (p *Plugin) Synchronize(_ context.Context, pods []*api.PodSandbox, containe
 			res = ctr.GetLinux().GetResources()
 		}
 		rec := p.buildRecord(pod, ctr, res)
+		if len(rec.BlockDevices) == 0 && ctr.GetPid() > 0 {
+			var linuxDevs []*api.LinuxDevice
+			if ctr.GetLinux() != nil {
+				linuxDevs = ctr.GetLinux().GetDevices()
+			}
+			if synMounts := p.recoverOverlayVolumeMounts(ctr.GetPid(), pod.GetUid()); len(synMounts) > 0 {
+				rec.BlockDevices = p.discoverBlockDevices(synMounts, linuxDevs, p.blockConfig())
+			}
+		}
 		if ctr.GetCreatedAt() > 0 {
 			rec.StartTimeNS = ctr.GetCreatedAt()
 		} else {
@@ -385,9 +399,114 @@ func (p *Plugin) buildRecord(pod *api.PodSandbox, ctr *api.Container, res *api.L
 		TopologyMode:     fusefs.ParseTopologyMode(topoMode),
 		Modules:          p.resolveModules(pod, ctr),
 		CPUSet:           extractEffectiveHostCPUSet(res, topoMode, cpuOverride, limit),
-		BlockDevices:     DiscoverBlockDevicesWithConfig(ctr.GetMounts(), linuxDevs, cfg),
+		BlockDevices:     p.discoverBlockDevices(ctr.GetMounts(), linuxDevs, cfg),
 		DiskPrefix:       cfg.DiskNamePrefix,
 	}
+}
+
+func (p *Plugin) discoverBlockDevices(mounts []*api.Mount, devices []*api.LinuxDevice, cfg BlockConfig) []fusefs.BlockDevice {
+	if p.discoverBlockDevs != nil {
+		return p.discoverBlockDevs(mounts, devices, cfg)
+	}
+	return DiscoverBlockDevicesWithConfig(mounts, devices, cfg)
+}
+
+func (p *Plugin) recoverOverlayVolumeMounts(pid uint32, podUID string) []*api.Mount {
+	if pid == 0 || (runtime.GOOS != "linux" && p.procRoot == "") {
+		return nil
+	}
+	procDir := p.procRoot
+	if procDir == "" {
+		procDir = "/proc"
+	}
+	pidStr := strconv.FormatUint(uint64(pid), 10)
+	raw, err := os.ReadFile(filepath.Join(procDir, pidStr, "mountinfo"))
+	if err != nil && p.procRoot == "" {
+		raw, err = os.ReadFile(filepath.Join("/proc/1/root/proc", pidStr, "mountinfo"))
+	}
+	if err != nil || len(raw) == 0 {
+		return nil
+	}
+	return parseOverlayUpperMountsFromMountinfo(raw, podUID)
+}
+
+// parseOverlayUpperMountsFromMountinfo inspects a container's /proc/<pid>/mountinfo
+// for overlayfs upperdir= paths under /var/lib/kubelet/pods/<podUID>/volumes/
+// so cold Synchronize can recover root/data block volumes after downstream NRI
+// plugins (10-overlay-nri / 20-docker-nri) stripped the raw PVC mounts.
+func parseOverlayUpperMountsFromMountinfo(raw []byte, podUID string) []*api.Mount {
+	if len(raw) == 0 || !fusefs.IsValidPodUID(podUID) {
+		return nil
+	}
+	wantPrefix := "/var/lib/kubelet/pods/" + podUID + "/volumes/"
+	seen := make(map[string]bool)
+	var out []*api.Mount
+	for line := range strings.SplitSeq(string(raw), "\n") {
+		before, after, ok := strings.Cut(line, " - ")
+		if !ok {
+			continue
+		}
+		beforeFields := strings.Fields(before)
+		afterFields := strings.Fields(after)
+		if len(beforeFields) < 5 || len(afterFields) < 3 || afterFields[0] != "overlay" {
+			continue
+		}
+		mountPoint := fusefs.UnescapeMountinfoField(beforeFields[4])
+		for opt := range strings.SplitSeq(afterFields[2], ",") {
+			val, ok := strings.CutPrefix(opt, "upperdir=")
+			if !ok || val == "" {
+				continue
+			}
+			val = fusefs.UnescapeMountinfoField(val)
+			if hasDotDotSegment(val) {
+				continue
+			}
+			cleanUpper := path.Clean(val)
+			if !strings.HasPrefix(cleanUpper, wantPrefix) || len(cleanUpper) <= len(wantPrefix) {
+				continue
+			}
+			if seen[cleanUpper] {
+				continue
+			}
+			seen[cleanUpper] = true
+			dest := path.Clean(mountPoint)
+			if dest == "" || dest == "." || isIgnoredMountDest(dest) {
+				dest = fmt.Sprintf("/.resview-overlay-%d", len(out))
+			}
+			out = append(out, &api.Mount{
+				Source:      cleanUpper,
+				Destination: dest,
+				Type:        "bind",
+			})
+		}
+	}
+	return out
+}
+
+func hasDotDotSegment(p string) bool {
+	for seg := range strings.SplitSeq(p, "/") {
+		if seg == ".." {
+			return true
+		}
+	}
+	return false
+}
+
+// isIgnoredMountDest reports runtime-managed mount destinations that are never
+// container data volumes.
+func isIgnoredMountDest(dest string) bool {
+	switch dest {
+	case "/", "/dev", "/dev/shm", "/proc", "/sys",
+		"/etc/hosts", "/etc/hostname", "/etc/resolv.conf",
+		"/dev/termination-log":
+		return true
+	}
+	for _, pfx := range []string{"/proc/", "/sys/", "/dev/", "/var/run/secrets/", "/run/secrets/"} {
+		if strings.HasPrefix(dest, pfx) {
+			return true
+		}
+	}
+	return false
 }
 
 // CreateContainer registers opted-in containers in state.slab and injects an
@@ -471,26 +590,83 @@ func (p *Plugin) UpdateContainer(_ context.Context, pod *api.PodSandbox, ctr *ap
 		p.recordError()
 		return nil, err
 	}
-	res := r
-	if res == nil || res.GetCpu() == nil {
-		res = nil
-		if ctr.GetLinux() != nil {
-			res = ctr.GetLinux().GetResources()
-		}
+	id := containerIdentifier(ctr)
+	existing, ok := w.Get(id)
+	if !ok {
+		return nil, nil // not registered (opted out at creation)
 	}
 	rounding := p.resolveCPURounding(pod, ctr)
 	cpuOverride := p.resolveCPUOverride(pod, ctr)
 	topoMode := p.resolveTopologyMode(pod, ctr)
-	limit := cpuLimitFromLinuxResourcesOpts(res, rounding, p.resolveCPUFallbackRequests(pod, ctr))
+
+	var baseCPU, updCPU *api.LinuxCPU
+	if ctr.GetLinux() != nil && ctr.GetLinux().GetResources() != nil {
+		baseCPU = ctr.GetLinux().GetResources().GetCpu()
+	}
+	if r != nil {
+		updCPU = r.GetCpu()
+	}
+	quotaExplicitClear := updCPU != nil && updCPU.GetQuota() != nil && updCPU.GetQuota().GetValue() < 0
+	hasUpdQuota := updCPU != nil && updCPU.GetQuota() != nil && updCPU.GetQuota().GetValue() != 0
+	hasUpdPeriod := updCPU != nil && updCPU.GetPeriod() != nil && updCPU.GetPeriod().GetValue() > 0
+	hasUpdShares := updCPU != nil && updCPU.GetShares() != nil && updCPU.GetShares().GetValue() > 0
+	hasUpdCpus := updCPU != nil && strings.TrimSpace(updCPU.GetCpus()) != ""
+	hasAnyUpdCPU := hasUpdQuota || hasUpdPeriod || hasUpdShares || hasUpdCpus
+
+	var limit int
+	var cpuSet []int
+	if r != nil && !hasAnyUpdCPU {
+		// CRI omitted CPU fields (e.g. memory-only in-place resize): preserve
+		// existing slab CPULimit and CPUSet rather than wiping them.
+		limit = existing.CPULimit
+		if topoMode == "host" && cpuOverride <= 0 && len(existing.CPUSet) > 0 {
+			cpuSet = existing.CPUSet
+			if limit > 0 && len(cpuSet) > limit {
+				cpuSet = cpuSet[:limit]
+			}
+		}
+	} else {
+		merged := &api.LinuxCPU{}
+		if baseCPU != nil {
+			merged.Shares = baseCPU.GetShares()
+			merged.Quota = baseCPU.GetQuota()
+			merged.Period = baseCPU.GetPeriod()
+			merged.Cpus = baseCPU.GetCpus()
+			merged.Mems = baseCPU.GetMems()
+		}
+		if updCPU != nil {
+			if quotaExplicitClear {
+				merged.Quota = nil
+			} else if hasUpdQuota {
+				merged.Quota = updCPU.GetQuota()
+			}
+			if hasUpdPeriod {
+				merged.Period = updCPU.GetPeriod()
+			}
+			if hasUpdShares {
+				merged.Shares = updCPU.GetShares()
+			}
+			if hasUpdCpus {
+				merged.Cpus = updCPU.GetCpus()
+			}
+		}
+		mergedRes := &api.LinuxResources{Cpu: merged}
+		limit = cpuLimitFromLinuxResourcesOpts(mergedRes, rounding, p.resolveCPUFallbackRequests(pod, ctr))
+		if limit == 0 && !quotaExplicitClear && existing.CPULimit > 0 && !hasUpdCpus {
+			limit = existing.CPULimit
+		}
+		cpuSet = extractEffectiveHostCPUSet(mergedRes, topoMode, cpuOverride, limit)
+	}
+
 	u := fusefs.CPUUpdate{
 		CPULimit:     limit,
 		CPUOverride:  cpuOverride,
 		CPURounding:  rounding,
 		TopologyMode: fusefs.ParseTopologyMode(topoMode),
-		CPUSet:       extractEffectiveHostCPUSet(res, topoMode, cpuOverride, limit),
+		CPUSet:       cpuSet,
 	}
-	if !w.UpdateCPU(containerIdentifier(ctr), u) {
-		return nil, nil // not registered (opted out at creation)
+	if !w.UpdateCPU(id, u) {
+		return nil, nil
 	}
 	if p.Logf != nil {
 		v := fusefs.ContainerRecord{CPULimit: u.CPULimit, CPUOverride: u.CPUOverride, TopologyMode: u.TopologyMode, CPUSet: u.CPUSet}
