@@ -1,13 +1,15 @@
 {{- define "resview-nri.metricsActive" -}}
-{{- if or .Values.metrics.enabled .Values.metrics.addr -}}
+{{- $metrics := .Values.metrics | default dict -}}
+{{- if or $metrics.enabled $metrics.addr -}}
 true
 {{- end -}}
 {{- end -}}
 
 {{- define "resview-nri.metricsPort" -}}
-{{- $port := int (default 9402 .Values.metrics.port) -}}
-{{- if .Values.metrics.addr -}}
-{{- $lastPart := last (splitList ":" .Values.metrics.addr) -}}
+{{- $metrics := .Values.metrics | default dict -}}
+{{- $port := int (default 9402 $metrics.port) -}}
+{{- if $metrics.addr -}}
+{{- $lastPart := last (splitList ":" $metrics.addr) -}}
 {{- if regexMatch "^[0-9]+$" $lastPart -}}
 {{- $parsed := int $lastPart -}}
 {{- if gt $parsed 0 -}}
@@ -19,8 +21,9 @@ true
 {{- end -}}
 
 {{- define "resview-nri.metricsAddr" -}}
-{{- if .Values.metrics.addr -}}
-{{- .Values.metrics.addr -}}
+{{- $metrics := .Values.metrics | default dict -}}
+{{- if $metrics.addr -}}
+{{- $metrics.addr -}}
 {{- else -}}
 {{- printf ":%s" (include "resview-nri.metricsPort" .) -}}
 {{- end -}}

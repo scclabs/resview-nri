@@ -1,4 +1,6 @@
-{{- if and (eq (include "resview-nri.metricsActive" .) "true") .Values.metrics.serviceMonitor.enabled }}
+{{- $metrics := .Values.metrics | default dict }}
+{{- $sm := $metrics.serviceMonitor | default dict }}
+{{- if and (eq (include "resview-nri.metricsActive" .) "true") $sm.enabled }}
 apiVersion: monitoring.coreos.com/v1
 kind: ServiceMonitor
 metadata:
@@ -10,7 +12,7 @@ metadata:
     app.kubernetes.io/component: metrics
     app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
     app.kubernetes.io/managed-by: {{ .Release.Service }}
-    {{- with .Values.metrics.serviceMonitor.labels }}
+    {{- with $sm.labels }}
     {{- toYaml . | nindent 4 }}
     {{- end }}
 spec:
@@ -25,13 +27,13 @@ spec:
   endpoints:
     - port: metrics
       path: /metrics
-      {{- with .Values.metrics.serviceMonitor.interval }}
+      {{- with $sm.interval }}
       interval: {{ . }}
       {{- end }}
-      {{- with .Values.metrics.serviceMonitor.scrapeTimeout }}
+      {{- with $sm.scrapeTimeout }}
       scrapeTimeout: {{ . }}
       {{- end }}
-      {{- if .Values.metrics.serviceMonitor.honorLabels }}
+      {{- if $sm.honorLabels }}
       honorLabels: true
       {{- end }}
 {{- end }}

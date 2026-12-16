@@ -1,7 +1,8 @@
-{{- if .Values.admissionPolicy.enabled }}
+{{- $ap := .Values.admissionPolicy | default dict }}
+{{- if $ap.enabled }}
 {{- $rawGroups := list "system:masters" }}
-{{- if and (hasKey .Values.admissionPolicy "exemptGroups") (not (kindIs "invalid" .Values.admissionPolicy.exemptGroups)) }}
-{{- $rawGroups = .Values.admissionPolicy.exemptGroups }}
+{{- if and (hasKey $ap "exemptGroups") (not (kindIs "invalid" $ap.exemptGroups)) }}
+{{- $rawGroups = $ap.exemptGroups }}
 {{- end }}
 {{- $exemptGroups := list }}
 {{- range $rawGroups }}
@@ -11,7 +12,7 @@
 {{- end }}
 {{- end }}
 {{- $exemptSAs := list }}
-{{- range (default (list) .Values.admissionPolicy.exemptServiceAccounts) }}
+{{- range (default (list) $ap.exemptServiceAccounts) }}
 {{- $sa := trim (toString .) }}
 {{- if ne $sa "" }}
 {{- if hasPrefix "system:serviceaccount:" $sa }}
@@ -31,7 +32,7 @@ metadata:
     app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
     app.kubernetes.io/managed-by: {{ .Release.Service }}
 spec:
-  failurePolicy: {{ .Values.admissionPolicy.failurePolicy | default "Fail" }}
+  failurePolicy: {{ $ap.failurePolicy | default "Fail" }}
   matchConstraints:
     resourceRules:
       - apiGroups: [""]
@@ -70,5 +71,5 @@ metadata:
 spec:
   policyName: {{ .Release.Name }}-annotations
   validationActions:
-    {{- toYaml (default (list "Deny") .Values.admissionPolicy.validationActions) | nindent 4 }}
+    {{- toYaml (default (list "Deny") $ap.validationActions) | nindent 4 }}
 {{- end }}
