@@ -808,9 +808,9 @@ func (r *SlabReader) refresh() {
 	now := time.Now().UnixNano()
 	r.mu.RLock()
 	mem := r.mem
-	needGrow := mem != nil && int(loadWord(mem, hdrCap*8)) > r.mapCap
+	needRemap := mem != nil && (!validSlabHeader(mem) || int(loadWord(mem, hdrCap*8)) > r.mapCap)
 	r.mu.RUnlock()
-	if mem != nil && !needGrow && now < r.nextOpen.Load() {
+	if mem != nil && !needRemap && now < r.nextOpen.Load() {
 		return
 	}
 	if mem != nil {
