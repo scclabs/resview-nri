@@ -280,18 +280,77 @@ func PingHolder(sockPath string) bool {
 // HolderHasFD returns true if the FUSE FD holder is reachable on sockPath and
 // currently holds a healthy escrowed /dev/fuse file descriptor.
 func HolderHasFD(sockPath string) bool {
+	hasFD, _, _ := HolderFDStatus(sockPath)
+	return hasFD
+}
+
+// HolderFDStatus probes sockPath with HAS_FD and returns:
+//   - hasFD: true if the holder confirmed it holds a healthy /dev/fuse FD ("YES")
+//   - supported: true if the holder understood HAS_FD ("YES" or "NO"); false if
+//     the peer is unreachable or is a legacy pre-v0.3.1 holder that closed the
+//     connection on unknown commands
+//   - peerPID: the kernel-verified peer PID from SO_PEERCRED (0 if unavailable)
+func HolderFDStatus(sockPath string) (hasFD, supported bool, peerPID int) {
 	conn, err := net.DialTimeout("unix", sockPath, time.Second)
 	if err != nil {
-		return false
+		return false, false, 0
 	}
 	defer func() { _ = conn.Close() }()
 	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+	if uconn, ok := conn.(*net.UnixConn); ok {
+		if raw, scErr := uconn.SyscallConn(); scErr == nil {
+			_ = raw.Control(func(fd uintptr) {
+				if cred, credErr := unix.GetsockoptUcred(int(fd), unix.SOL_SOCKET, unix.SO_PEERCRED); credErr == nil && cred != nil {
+					peerPID = int(cred.Pid)
+				}
+			})
+		}
+	}
 	if _, err := conn.Write([]byte("HAS_FD\n")); err != nil {
-		return false
+		return false, false, peerPID
 	}
 	buf := make([]byte, 32)
 	n, err := conn.Read(buf)
-	return err == nil && strings.TrimSpace(string(buf[:n])) == "YES"
+	if err != nil || n == 0 {
+		return false, false, peerPID
+	}
+	switch strings.TrimSpace(string(buf[:n])) {
+	case "YES":
+		return true, true, peerPID
+	case "NO":
+		return false, true, peerPID
+	default:
+		return false, false, peerPID
+	}
+}
+
+// UpgradeLegacyHolder terminates a legacy pre-v0.3.1 --hold-fuse-fd process
+// (which did not implement HAS_FD or dedicated holder cgroup isolation) and
+// spawns a fresh holder binary. Callers must invoke this ONLY while a live
+// --serve-fuse process holds the active /dev/fuse FD open, and re-escrow the FD
+// immediately afterwards via RequestEscrow.
+func UpgradeLegacyHolder(selfBin, runtimeRoot string, peerPID int, logf func(string, ...any)) error {
+	if logf == nil {
+		logf = func(string, ...any) {}
+	}
+	sockPath := filepath.Join(runtimeRoot, holderSockName)
+	if peerPID > 1 && peerPID != os.Getpid() {
+		logf("Upgrading legacy FUSE FD holder pid=%d sock=%s", peerPID, sockPath)
+		_ = unix.Kill(peerPID, unix.SIGTERM)
+		deadline := time.Now().Add(1500 * time.Millisecond)
+		for time.Now().Before(deadline) {
+			if !PingHolder(sockPath) {
+				break
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		if PingHolder(sockPath) {
+			_ = unix.Kill(peerPID, unix.SIGKILL)
+			time.Sleep(100 * time.Millisecond)
+		}
+	}
+	_ = os.Remove(sockPath)
+	return EnsureFuseHolder(selfBin, runtimeRoot, logf)
 }
 
 // StoreFDInHolder sends a duplicate of fd to the FUSE FD holder for escrow.

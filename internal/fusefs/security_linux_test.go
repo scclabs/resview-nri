@@ -336,3 +336,38 @@ func TestSecurityLoadavgNSpidTranslation(t *testing.T) {
 		t.Fatalf("loadavg fallback = %q, want last_pid=1", string(outFallback))
 	}
 }
+
+func TestHolderFDStatusDetectsLegacyHolder(t *testing.T) {
+	dir := t.TempDir()
+	sockPath := filepath.Join(dir, "legacy-holder.sock")
+	ln, err := listenHandoff(sockPath)
+	if err != nil {
+		t.Fatalf("listenHandoff: %v", err)
+	}
+	defer func() { _ = ln.Close() }()
+
+	go func() {
+		for {
+			c, aErr := ln.Accept()
+			if aErr != nil {
+				return
+			}
+			buf := make([]byte, 32)
+			n, _ := c.Read(buf)
+			if strings.TrimSpace(string(buf[:n])) == "PING" {
+				_, _ = c.Write([]byte("PONG\n"))
+			}
+			// Simulate pre-v0.3.1 holder closing connection on unknown HAS_FD.
+			_ = c.Close()
+		}
+	}()
+
+	if !PingHolder(sockPath) {
+		t.Fatal("PingHolder returned false for legacy holder")
+	}
+	hasFD, supported, peerPID := HolderFDStatus(sockPath)
+	if hasFD || supported || peerPID != os.Getpid() {
+		t.Fatalf("HolderFDStatus(legacy) = (hasFD=%v, supported=%v, peerPID=%d), want (false, false, %d)",
+			hasFD, supported, peerPID, os.Getpid())
+	}
+}

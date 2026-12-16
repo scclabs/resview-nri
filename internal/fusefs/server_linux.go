@@ -426,7 +426,18 @@ func EnsureFuseDaemon(selfBin, runtimeRoot, version string, opts FuseOptions, lo
 }
 
 func ensureHolderEscrowed(selfBin, runtimeRoot, handoffSock, holderSock string, logf func(string, ...any)) {
-	if err := EnsureFuseHolder(selfBin, runtimeRoot, logf); err != nil {
+	hasFD, supported, peerPID := HolderFDStatus(holderSock)
+	if hasFD {
+		return
+	}
+	if !supported && peerPID > 1 && PingHolder(holderSock) {
+		// Pre-v0.3.1 holder does not understand HAS_FD and runs inside the shared
+		// resview-fused cgroup; replace it cleanly while live --serve-fuse holds
+		// /dev/fuse open, then immediately re-escrow the live FD.
+		if err := UpgradeLegacyHolder(selfBin, runtimeRoot, peerPID, logf); err != nil {
+			logf("warning: failed to upgrade legacy FUSE FD holder (%v); continuing with existing holder", err)
+		}
+	} else if err := EnsureFuseHolder(selfBin, runtimeRoot, logf); err != nil {
 		logf("warning: FUSE FD holder unavailable (%v); continuing without crash escrow", err)
 		return
 	}
