@@ -79,6 +79,28 @@ func TestSecurityOCIHookBlocksTraversalAndSymlinks(t *testing.T) {
 		t.Fatal("resolveBundleRootfs followed a symlinked config.json")
 	}
 
+	// Bundle root.path pointing at "/" or resolving to the host rootfs inode
+	// must be rejected so --oci-hook can never bind-mount over host /proc or /sys.
+	hostRootBundle := filepath.Join(dir, "host-root-bundle")
+	if err := os.MkdirAll(hostRootBundle, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(hostRootBundle, "config.json"), []byte(`{"root":{"path":"/"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := resolveBundleRootfs(hostRootBundle); err == nil {
+		t.Fatal("resolveBundleRootfs accepted root.path == \"/\"")
+	}
+	if err := os.Symlink("/", filepath.Join(hostRootBundle, "rootfs")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(hostRootBundle, "config.json"), []byte(`{"root":{"path":"rootfs"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := resolveBundleRootfs(hostRootBundle); err == nil {
+		t.Fatal("resolveBundleRootfs accepted rootfs symlinked to host \"/\"")
+	}
+
 	// Symlinks planted in the container rootfs (final or intermediate
 	// component) must never be followed, via openat2 or the fallback walk.
 	rootfs := filepath.Join(dir, "rootfs")

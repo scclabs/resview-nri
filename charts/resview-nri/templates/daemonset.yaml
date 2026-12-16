@@ -1,15 +1,8 @@
 {{- $image := printf "%s:%s" .Values.image.repository (default .Chart.AppVersion .Values.image.tag) }}
 {{- $nriDir := dir .Values.nriSocketPath }}
-{{- $metricsPort := 9402 }}
-{{- if .Values.metrics.addr }}
-{{- $lastPart := last (splitList ":" .Values.metrics.addr) }}
-{{- if regexMatch "^[0-9]+$" $lastPart }}
-{{- $parsedPort := int $lastPart }}
-{{- if gt $parsedPort 0 }}
-{{- $metricsPort = $parsedPort }}
-{{- end }}
-{{- end }}
-{{- end }}
+{{- $metricsActive := eq (include "resview-nri.metricsActive" .) "true" }}
+{{- $metricsPort := int (include "resview-nri.metricsPort" .) }}
+{{- $metricsAddr := include "resview-nri.metricsAddr" . }}
 apiVersion: apps/v1
 kind: DaemonSet
 metadata:
@@ -29,7 +22,7 @@ spec:
     type: RollingUpdate
   template:
     metadata:
-      {{- if .Values.metrics.addr }}
+      {{- if $metricsActive }}
       annotations:
         prometheus.io/scrape: "true"
         prometheus.io/port: {{ $metricsPort | quote }}
@@ -101,10 +94,10 @@ spec:
             - --allow-host-root-mounts={{ join "," . }}
             {{- end }}
             - --disk-name-prefix={{ .Values.blockDevices.diskNamePrefix | default "vd" }}
-            {{- if .Values.metrics.addr }}
-            - --metrics-addr={{ .Values.metrics.addr }}
+            {{- if $metricsActive }}
+            - --metrics-addr={{ $metricsAddr }}
             {{- end }}
-          {{- if .Values.metrics.addr }}
+          {{- if $metricsActive }}
           ports:
             - name: metrics
               containerPort: {{ $metricsPort }}

@@ -61,7 +61,13 @@ helm upgrade --install resview-nri oci://ghcr.io/scclabs/charts/resview-nri \
 | `blockDevices.ignoreMounts` | `[]` | 从块设备发现中排除的挂载目标路径（`--ignore-mounts`） |
 | `blockDevices.allowHostRootMounts` | `[]` | 允许暴露宿主机根盘的挂载目标路径（`--allow-host-root-mounts`） |
 | `blockDevices.diskNamePrefix` | `vd` | 虚拟磁盘名前缀（`--disk-name-prefix`） |
-| `metrics.addr` | `""` | Prometheus HTTP 监听地址（如 `":9402"`）。非空时自动传入 `--metrics-addr`、添加 `metrics` 容器端口并在 Pod 模板注入 `prometheus.io/scrape`、`prometheus.io/port` 与 `prometheus.io/path` 注解 |
+| `metrics.enabled` | `false` | 是否启用 Prometheus `/metrics` 端点与 metrics `Service` |
+| `metrics.addr` | `""` | Prometheus HTTP 监听地址覆盖值（如 `":9402"`）。非空或 `metrics.enabled=true` 时自动启用容器端口、`Service` 及 Pod 抓取注解 |
+| `metrics.port` | `9402` | Prometheus 监听端口（当 `metrics.addr` 为空且 `metrics.enabled=true` 时使用） |
+| `metrics.serviceMonitor.enabled` | `false` | 是否创建 Prometheus Operator `ServiceMonitor`（需同时开启 `metrics.enabled` 或 `metrics.addr`） |
+| `admissionPolicy.enabled` | `false` | 是否部署 Kubernetes `ValidatingAdmissionPolicy` 与 Binding 以限制非豁免调用方设置或修改 `resview.nri.scclabs.dev/*` Pod 注解 |
+| `admissionPolicy.exemptGroups` | `["system:masters"]` | 允许设置/修改 `resview.nri.scclabs.dev/*` 注解的用户组列表（支持显式设为空列表 `[]`） |
+| `admissionPolicy.exemptServiceAccounts` | `[]` | 允许设置/修改 `resview.nri.scclabs.dev/*` 注解的 ServiceAccount 列表 |
 | `priorityClassName` | `system-node-critical` | DaemonSet Pod 优先级类 |
 | `nodeSelector` | `{}` | DaemonSet 节点选择器 |
 | `tolerations` | `[{"operator":"Exists"}]` | DaemonSet 容忍度配置 |

@@ -355,3 +355,31 @@ func TestParseIOStatForDevicesMultiPrefixLine(t *testing.T) {
 		t.Fatalf("vdb io.stat mismatch (multi-prefix line): %+v", out[1])
 	}
 }
+
+func TestRenderCPUInfoHostOfflineCoreIDLookup(t *testing.T) {
+	// Simulate host /proc/cpuinfo where cores 1, 3, 5, 7 are offline so stanza
+	// slice indices (0..3) do NOT match processor IDs (0, 2, 4, 8).
+	hostCPU := []byte(
+		"processor\t: 0\nmodel name\t: Core-0\napicid\t\t: 0\nphysical id\t: 0\nsiblings\t: 4\ncore id\t\t: 0\ncpu cores\t: 4\n\n" +
+			"processor\t: 2\nmodel name\t: Core-2\napicid\t\t: 4\nphysical id\t: 0\nsiblings\t: 4\ncore id\t\t: 2\ncpu cores\t: 4\n\n" +
+			"processor\t: 4\nmodel name\t: Core-4\napicid\t\t: 8\nphysical id\t: 1\nsiblings\t: 4\ncore id\t\t: 0\ncpu cores\t: 4\n\n" +
+			"processor\t: 8\nmodel name\t: Core-8\napicid\t\t: 16\nphysical id\t: 1\nsiblings\t: 4\ncore id\t\t: 4\ncpu cores\t: 4\n\n",
+	)
+	layout := &CPUInfoLayout{
+		HostIDs:  []int{2, 8, 99}, // 99 is absent -> falls back to first stanza (Core-0)
+		PhysID:   []string{"0", "1", "0"},
+		CoreID:   []string{"0", "0", "1"},
+		Siblings: []int{1, 1, 1},
+		Cores:    []int{1, 1, 1},
+	}
+	out := string(RenderCPUInfoHost(hostCPU, layout))
+	if !strings.Contains(out, "processor\t: 0\nmodel name\t: Core-2\napicid\t\t: 4\n") {
+		t.Fatalf("virtual CPU 0 should map to host processor 2 (Core-2, apicid 4), got:\n%s", out)
+	}
+	if !strings.Contains(out, "processor\t: 1\nmodel name\t: Core-8\napicid\t\t: 16\n") {
+		t.Fatalf("virtual CPU 1 should map to host processor 8 (Core-8, apicid 16), got:\n%s", out)
+	}
+	if !strings.Contains(out, "processor\t: 2\nmodel name\t: Core-0\napicid\t\t: 0\n") {
+		t.Fatalf("absent processor ID 99 should fall back to first stanza (Core-0), got:\n%s", out)
+	}
+}

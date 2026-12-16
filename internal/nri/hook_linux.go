@@ -275,14 +275,36 @@ func resolveBundleRootfs(bundle string) (string, error) {
 	if cfg.Root.Path == "" {
 		return "", errors.New("bundle config.json has empty root.path")
 	}
+	var rootfs string
 	if filepath.IsAbs(cfg.Root.Path) {
-		return filepath.Clean(cfg.Root.Path), nil
+		rootfs = filepath.Clean(cfg.Root.Path)
+	} else {
+		joined := filepath.Clean(filepath.Join(bundle, cfg.Root.Path))
+		if !strings.HasPrefix(joined, bundle+"/") && joined != bundle {
+			return "", fmt.Errorf("bundle root.path %q escapes bundle %q", cfg.Root.Path, bundle)
+		}
+		rootfs = joined
 	}
-	joined := filepath.Clean(filepath.Join(bundle, cfg.Root.Path))
-	if !strings.HasPrefix(joined, bundle+"/") && joined != bundle {
-		return "", fmt.Errorf("bundle root.path %q escapes bundle %q", cfg.Root.Path, bundle)
+	if rootfs == "/" || sameHostRootInode(rootfs) {
+		return "", fmt.Errorf("refusing bundle root.path %q resolving to host rootfs", cfg.Root.Path)
 	}
-	return joined, nil
+	return rootfs, nil
+}
+
+func sameHostRootInode(rootfs string) bool {
+	var targetSt unix.Stat_t
+	if err := unix.Stat(rootfs, &targetSt); err != nil {
+		return false
+	}
+	var rootSt unix.Stat_t
+	if err := unix.Stat("/", &rootSt); err == nil && rootSt.Dev == targetSt.Dev && rootSt.Ino == targetSt.Ino {
+		return true
+	}
+	var initRootSt unix.Stat_t
+	if err := unix.Stat("/proc/1/root", &initRootSt); err == nil && initRootSt.Dev == targetSt.Dev && initRootSt.Ino == targetSt.Ino {
+		return true
+	}
+	return false
 }
 
 // readFileNoFollow reads a regular file without following a final symlink,

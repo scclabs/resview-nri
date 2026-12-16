@@ -25,6 +25,7 @@ import (
 	"testing"
 
 	"github.com/containerd/nri/pkg/api"
+	"golang.org/x/sys/unix"
 )
 
 func TestDefaultBlockConfig(t *testing.T) {
@@ -141,5 +142,124 @@ func TestDiscoverBlockDevicesWithConfigAndRawBlockPVC(t *testing.T) {
 	// Priority default: Raw Block PVC /dev/raw-pvc -> xvc (resolved to whole 252:16, isPart=true -> exclusive=false)
 	if got[2].Name != "xvc" || got[2].Major != 252 || got[2].Minor != 16 || got[2].Sectors != 102400 || got[2].Exclusive {
 		t.Fatalf("unexpected device[2]: %+v", got[2])
+	}
+}
+
+func TestResolveWholeDiskSysfsSymlinks(t *testing.T) {
+	sysRoot := t.TempDir()
+	blockDir := filepath.Join(sysRoot, "block")
+	if err := os.MkdirAll(blockDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Real Linux /sys/dev/block/<maj>:<min> layout uses relative symlinks into
+	// ../devices/<disk>/<part>, so lexical filepath.Join(devDir, "..", "dev")
+	// without os.Readlink would wrongly hit /sys/dev/block/dev (ENOENT).
+	mkWholeAndPartSymlinks := func(diskName string, wMaj, wMin uint32, wSize, hwSec string, partName string, pMaj, pMin uint32) {
+		diskDir := filepath.Join(sysRoot, "devices", diskName)
+		partDir := filepath.Join(diskDir, partName)
+		if err := os.MkdirAll(filepath.Join(diskDir, "queue"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(partDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		_ = os.WriteFile(filepath.Join(diskDir, "dev"), []byte(fmt.Sprintf("%d:%d\n", wMaj, wMin)), 0o444)
+		_ = os.WriteFile(filepath.Join(diskDir, "size"), []byte(wSize+"\n"), 0o444)
+		_ = os.WriteFile(filepath.Join(diskDir, "queue", "hw_sector_size"), []byte(hwSec+"\n"), 0o444)
+		_ = os.WriteFile(filepath.Join(partDir, "dev"), []byte(fmt.Sprintf("%d:%d\n", pMaj, pMin)), 0o444)
+		_ = os.WriteFile(filepath.Join(partDir, "partition"), []byte("1\n"), 0o444)
+
+		if err := os.Symlink(filepath.Join("..", "devices", diskName), filepath.Join(blockDir, fmt.Sprintf("%d:%d", wMaj, wMin))); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(filepath.Join("..", "devices", diskName, partName), filepath.Join(blockDir, fmt.Sprintf("%d:%d", pMaj, pMin))); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	mkWholeAndPartSymlinks("sda", 8, 0, "2000000", "512", "sda1", 8, 1)
+	mkWholeAndPartSymlinks("vdb", 252, 16, "409600", "4096", "vdb1", 252, 17)
+
+	sysDevBlock := func(maj, min uint32) string {
+		return filepath.Join(blockDir, fmt.Sprintf("%d:%d", maj, min))
+	}
+
+	maj, min, isPart := resolveWholeDiskWithSys(8, 1, sysDevBlock)
+	if maj != 8 || min != 0 || !isPart {
+		t.Fatalf("resolveWholeDiskWithSys(8:1 symlink) = (%d:%d, isPart=%v), want (8:0, true)", maj, min, isPart)
+	}
+	wMaj, wMin, wPart := resolveWholeDiskWithSys(252, 16, sysDevBlock)
+	if wMaj != 252 || wMin != 16 || wPart {
+		t.Fatalf("resolveWholeDiskWithSys(252:16 whole symlink) = (%d:%d, isPart=%v), want (252:16, false)", wMaj, wMin, wPart)
+	}
+
+	deps := blockDiscoveryDeps{
+		hostRootBlockDev: func() (uint32, uint32) { return 8, 0 },
+		statDev: func(hostPath string) (uint32, uint32, bool) {
+			switch hostPath {
+			case "/var/lib/kubelet/pods/p1/emptydir":
+				return 8, 1, true // host root partition -> resolved via symlink to 8:0 and filtered!
+			case "/var/lib/kubelet/pods/p1/pvc":
+				return 252, 17, true // PVC partition -> resolved via symlink to 252:16
+			default:
+				return 0, 0, false
+			}
+		},
+		sysDevBlock: sysDevBlock,
+	}
+	mounts := []*api.Mount{
+		{Source: "/var/lib/kubelet/pods/p1/emptydir", Destination: "/cache"},
+		{Source: "/var/lib/kubelet/pods/p1/pvc", Destination: "/data"},
+	}
+	got := discoverBlockDevicesWithDeps(mounts, nil, DefaultBlockConfig(), deps)
+	if len(got) != 1 || got[0].Name != "vda" || got[0].Major != 252 || got[0].Minor != 16 || got[0].Sectors != 409600 || got[0].HwSectorSize != 4096 {
+		t.Fatalf("expected only PVC whole disk 252:16 (host root partition 8:1 filtered), got %+v", got)
+	}
+}
+
+func TestStatPathInRootConfinesAbsoluteSymlinks(t *testing.T) {
+	fakeHostRoot := t.TempDir()
+	outerSecret := filepath.Join(t.TempDir(), "outer-file")
+	if err := os.WriteFile(outerSecret, []byte("outer"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Host has /var/lib/kubelet -> /data/kubelet (an absolute symlink) and the
+	// real volume directory at /data/kubelet/pods/p1/vol inside fakeHostRoot.
+	volTarget := filepath.Join(fakeHostRoot, "data", "kubelet", "pods", "p1", "vol")
+	if err := os.MkdirAll(volTarget, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(fakeHostRoot, "var", "lib"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("/data/kubelet", filepath.Join(fakeHostRoot, "var", "lib", "kubelet")); err != nil {
+		t.Fatal(err)
+	}
+	// Plant an absolute symlink pointing to outerSecret outside fakeHostRoot.
+	if err := os.Symlink(outerSecret, filepath.Join(fakeHostRoot, "var", "lib", "escape")); err != nil {
+		t.Fatal(err)
+	}
+
+	var wantSt, gotSt unix.Stat_t
+	if err := unix.Stat(volTarget, &wantSt); err != nil {
+		t.Fatal(err)
+	}
+	if err := statPathInRoot(fakeHostRoot, "/var/lib/kubelet/pods/p1/vol", &gotSt); err != nil {
+		t.Fatalf("statPathInRoot absolute host symlink failed: %v", err)
+	}
+	if gotSt.Dev != wantSt.Dev || gotSt.Ino != wantSt.Ino {
+		t.Fatalf("statPathInRoot inode = (%d,%d), want (%d,%d)", gotSt.Dev, gotSt.Ino, wantSt.Dev, wantSt.Ino)
+	}
+
+	// Unless outerSecret's path also exists inside fakeHostRoot (it does not),
+	// RESOLVE_IN_ROOT confines the absolute symlink inside fakeHostRoot -> ENOENT.
+	var escSt unix.Stat_t
+	if err := statPathInRoot(fakeHostRoot, "/var/lib/escape", &escSt); err == nil {
+		if probeFD, pErr := unix.Openat2(unix.AT_FDCWD, fakeHostRoot, &unix.OpenHow{Flags: unix.O_PATH | unix.O_CLOEXEC}); pErr == nil {
+			_ = unix.Close(probeFD)
+			t.Fatalf("expected RESOLVE_IN_ROOT to confine absolute symlink inside fakeHostRoot")
+		}
 	}
 }

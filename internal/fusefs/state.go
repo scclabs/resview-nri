@@ -27,6 +27,9 @@ import (
 // MaxSlotDisks is the number of block devices stored per container record.
 const MaxSlotDisks = 48
 
+// HolderSockName is the Unix domain socket filename for the detached FUSE FD escrow holder.
+const HolderSockName = "holder.sock"
+
 // MaxSlotCPURanges is the number of cpuset ranges stored per container record.
 const MaxSlotCPURanges = 64
 
@@ -250,6 +253,29 @@ func IsSafeDevName(name string) bool {
 // IsSafeDiskPrefix reports whether prefix can be used to name virtual disks.
 func IsSafeDiskPrefix(prefix string) bool {
 	return len(prefix) >= 1 && len(prefix) <= 15 && IsSafeDevName(prefix+"a")
+}
+
+// UnescapeMountinfoField decodes kernel 3-digit octal escapes (\040, \011,
+// \012, \134, etc.) in /proc/<pid>/mountinfo fields.
+func UnescapeMountinfoField(s string) string {
+	if strings.IndexByte(s, '\\') < 0 {
+		return s
+	}
+	b := make([]byte, 0, len(s))
+	for i := 0; i < len(s); {
+		if s[i] == '\\' && i+3 < len(s) &&
+			s[i+1] >= '0' && s[i+1] <= '3' &&
+			s[i+2] >= '0' && s[i+2] <= '7' &&
+			s[i+3] >= '0' && s[i+3] <= '7' {
+			v := (s[i+1]-'0')<<6 | (s[i+2]-'0')<<3 | (s[i+3] - '0')
+			b = append(b, v)
+			i += 4
+			continue
+		}
+		b = append(b, s[i])
+		i++
+	}
+	return string(b)
 }
 
 // VirtualDiskName returns the idx-th virtual disk name: <prefix>a..<prefix>z,

@@ -24,6 +24,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -329,6 +330,126 @@ func TestHandoffStatusAndShutdown(t *testing.T) {
 	// Verify listener does not accept any longer.
 	if _, err := net.DialTimeout("unix", sockPath, 100*time.Millisecond); err == nil {
 		t.Fatalf("expected dial after shutdown to fail")
+	}
+}
+
+func TestHandoffEscrowAndUnexpectedLoopExitTearsDownZombie(t *testing.T) {
+	dir := t.TempDir()
+	handoffSock := filepath.Join(dir, "handoff.sock")
+	holderSock := filepath.Join(dir, holderSockName)
+
+	holderLn, err := listenHandoff(holderSock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	holderDone := make(chan error, 1)
+	go func() { holderDone <- serveHolderLoop(holderLn, holderSock) }()
+	t.Cleanup(func() {
+		_ = ShutdownHolder(holderSock)
+		_ = holderLn.Close()
+		<-holderDone
+	})
+
+	var pipeFDs [2]int
+	if err := unix.Pipe2(pipeFDs[:], unix.O_CLOEXEC|unix.O_NONBLOCK); err != nil {
+		t.Fatal(err)
+	}
+	var fusePipe [2]int
+	if err := unix.Pipe2(fusePipe[:], unix.O_CLOEXEC|unix.O_NONBLOCK); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = unix.Close(pipeFDs[0])
+		_ = unix.Close(fusePipe[0])
+		_ = unix.Close(fusePipe[1])
+	})
+
+	srv := newTestServer(t, dir, filepath.Join(dir, "cgroup"), filepath.Join(dir, "proc"), ViewScopeContainer)
+	srv.HandoffSock = handoffSock
+	srv.Version = "0.3.1"
+	srv.workers = 2
+	srv.fuseFD = fusePipe[0]
+	srv.stopPipeR = pipeFDs[0]
+	srv.stopPipeW = pipeFDs[1]
+
+	go srv.serveLoop()
+	ln, err := listenHandoff(handoffSock)
+	if err != nil {
+		srv.stopLoop()
+		t.Fatal(err)
+	}
+	loopErr := make(chan error, 1)
+	go func() {
+		loopErr <- srv.serveHandoffLoop(ln, holderSock)
+	}()
+
+	// Re-escrow live fuseFD into the fresh holder via ESCROW on handoff.sock.
+	if HolderHasFD(holderSock) {
+		t.Fatal("holder should not have FD before RequestEscrow")
+	}
+	if err := RequestEscrow(handoffSock); err != nil {
+		t.Fatalf("RequestEscrow: %v", err)
+	}
+	if !HolderHasFD(holderSock) {
+		t.Fatal("expected HolderHasFD true after RequestEscrow")
+	}
+
+	// Simulate /dev/fuse dying unexpectedly (peer close -> POLLHUP in serveWorker).
+	_ = unix.Close(fusePipe[1])
+
+	select {
+	case err := <-loopErr:
+		if err == nil {
+			t.Fatal("expected non-nil error from serveHandoffLoop when serveLoop exits unexpectedly")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for zombie --serve-fuse teardown after unexpected serveLoop exit")
+	}
+
+	if _, err := os.Lstat(handoffSock); !os.IsNotExist(err) {
+		t.Fatalf("expected handoff.sock removed on unexpected loop exit, err=%v", err)
+	}
+	if _, alive := PingHandoff(handoffSock); alive {
+		t.Fatal("zombie handoff.sock still answered PING after unexpected loop exit")
+	}
+	if HolderHasFD(holderSock) {
+		t.Fatal("expected dead FD cleared from holder on unexpected loop exit")
+	}
+}
+
+func TestIsMountPointSymlinkAndOctalUnescape(t *testing.T) {
+	dir := t.TempDir()
+	realRun := filepath.Join(dir, "run", "resview-nri")
+	fuseDir := filepath.Join(realRun, "fuse")
+	if err := os.MkdirAll(fuseDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	varDir := filepath.Join(dir, "var")
+	if err := os.MkdirAll(varDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(dir, "run"), filepath.Join(varDir, "run")); err != nil {
+		t.Fatal(err)
+	}
+
+	symlinkTarget := filepath.Join(varDir, "run", "resview-nri", "fuse")
+	mountinfo := fmt.Sprintf("99 25 0:55 / %s ro,nosuid,nodev,noexec shared:44 - fuse.resview resview-nri ro\n", fuseDir)
+	if !isMountPointInMountinfo(symlinkTarget, []byte(mountinfo)) {
+		t.Fatalf("expected symlinked target %s to match canonical mount %s", symlinkTarget, fuseDir)
+	}
+
+	// Nonexistent child under symlinked parent still canonicalizes via parent EvalSymlinks.
+	unmountedChild := filepath.Join(varDir, "run", "resview-nri", "pending")
+	mountinfoPending := fmt.Sprintf("100 25 0:56 / %s rw - tmpfs tmpfs rw\n", filepath.Join(realRun, "pending"))
+	if !isMountPointInMountinfo(unmountedChild, []byte(mountinfoPending)) {
+		t.Fatalf("expected parent-resolved symlink path %s to match mountinfo", unmountedChild)
+	}
+
+	// Kernel octal escapes (\040 space, \011 tab, \012 newline, \134 backslash).
+	escapedLine := "101 25 0:57 / /mnt/with\\040space\\011tab\\134slash\\012nl rw - tmpfs tmpfs rw\n"
+	wantPath := "/mnt/with space\ttab\\slash\nnl"
+	if !isMountPointInMountinfo(wantPath, []byte(escapedLine)) {
+		t.Fatalf("expected octal-escaped mountinfo entry to match %q", wantPath)
 	}
 }
 
@@ -638,6 +759,88 @@ func TestNestedDockerDynamicSysCPUOnline(t *testing.T) {
 	}
 	if got, errno := srv.renderNodeForPIDScratch(cpu2OnlineID, 5003, &scratch); errno != 0 || string(got) != "0\n" {
 		t.Fatalf("inner limited cpu2/online = (%q, %d), want (\"0\\n\", 0)", string(got), errno)
+	}
+}
+
+func TestNestedDockerUptimeAndCPUOverrideClamp(t *testing.T) {
+	tmp := t.TempDir()
+	cgRoot := filepath.Join(tmp, "cgroup")
+	procRoot := filepath.Join(tmp, "proc")
+	podUID := "bbbbbbbb-cccc-dddd-eeee-ffffffffffff"
+	podRel := "/kubepods.slice/kubepods-burstable.slice/kubepods-burstable-podbbbbbbbb_cccc_dddd_eeee_ffffffffffff.slice"
+	outerRel := podRel + "/cri-containerd-outerdevbox0099.scope"
+	innerDefaultRel := podRel + "/docker/innerfresh0001"
+	innerSmallRel := podRel + "/docker/innersmall0002"
+
+	for _, rel := range []string{podRel, outerRel, innerDefaultRel, innerSmallRel} {
+		if err := os.MkdirAll(filepath.Join(cgRoot, strings.TrimPrefix(rel, "/")), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mustWrite := func(p, body string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mustWrite(filepath.Join(procRoot, "cpuinfo"), "processor\t: 0\nBogoMIPS\t: 100.00\n\n")
+	// Pod limit is 8 CPUs, while outer Pod record sets CPUOverride = 4 (smaller than Pod limit).
+	mustWrite(filepath.Join(cgRoot, strings.TrimPrefix(podRel, "/"), "cpu.max"), "800000 100000\n")
+	mustWrite(filepath.Join(cgRoot, strings.TrimPrefix(outerRel, "/"), "cpu.max"), "800000 100000\n")
+	mustWrite(filepath.Join(cgRoot, strings.TrimPrefix(innerDefaultRel, "/"), "cpu.max"), "max 100000\n")
+	mustWrite(filepath.Join(cgRoot, strings.TrimPrefix(innerSmallRel, "/"), "cpu.max"), "200000 100000\n")
+	mustWrite(filepath.Join(procRoot, "6001", "cgroup"), "0::"+outerRel+"\n")
+	mustWrite(filepath.Join(procRoot, "6002", "cgroup"), "0::"+innerDefaultRel+"\n")
+	mustWrite(filepath.Join(procRoot, "6003", "cgroup"), "0::"+innerSmallRel+"\n")
+
+	// Outer container started 10 hours ago; inner Docker container cgroup was just created.
+	outerStart := time.Now().Add(-10 * time.Hour).UnixNano()
+	srv := newTestServer(t, tmp, cgRoot, procRoot, ViewScopeContainer, ContainerRecord{
+		ContainerID: "outerdevbox0099",
+		PodUID:      podUID,
+		StartTimeNS: outerStart,
+		CPULimit:    8,
+		CPUOverride: 4,
+		CPURounding: CPURoundingCeil,
+		Modules:     ModAll,
+	})
+	srv.hostCPUs = 16
+
+	var scratch [8192]byte
+	// Outer container uptime reflects outerStart (~36000s).
+	upOuterRaw, errno := srv.renderNodeForPIDScratch(nodeUptime, 6001, &scratch)
+	if errno != 0 {
+		t.Fatalf("outer uptime errno = %d", errno)
+	}
+	upOuter, err := strconv.ParseFloat(strings.Fields(string(upOuterRaw))[0], 64)
+	if err != nil || upOuter < 35000 {
+		t.Fatalf("outer uptime = %v (%q), want >= 35000s", upOuter, string(upOuterRaw))
+	}
+
+	// Nested Docker container must derive uptime from its own cgroup Ctim (freshly created, < 60s),
+	// NOT from the outer Pod's 10-hour-old StartTimeNS!
+	upInnerRaw, errno := srv.renderNodeForPIDScratch(nodeUptime, 6002, &scratch)
+	if errno != 0 {
+		t.Fatalf("inner uptime errno = %d", errno)
+	}
+	upInner, err := strconv.ParseFloat(strings.Fields(string(upInnerRaw))[0], 64)
+	if err != nil || upInner >= 60 {
+		t.Fatalf("inner uptime leaked outer Pod start time: got %.2fs (%q), want < 60s", upInner, string(upInnerRaw))
+	}
+
+	// Inner container without --cpus must clamp /proc/cpuinfo to <= rec.VirtualCPUs() (4),
+	// never exposing 8 processors when shared sys-cpu only renders cpu0..cpu3.
+	cpuInnerDefault, errno := srv.renderNodeForPIDScratch(nodeCPUInfo, 6002, &scratch)
+	if errno != 0 || strings.Count(string(cpuInnerDefault), "processor\t:") != 4 {
+		t.Fatalf("inner default cpuinfo expected 4 clamped CPUs, errno=%d:\n%s", errno, string(cpuInnerDefault))
+	}
+	// Inner container with --cpus 2 (< 4) still sees 2 processors.
+	cpuInnerSmall, errno := srv.renderNodeForPIDScratch(nodeCPUInfo, 6003, &scratch)
+	if errno != 0 || strings.Count(string(cpuInnerSmall), "processor\t:") != 2 {
+		t.Fatalf("inner --cpus 2 cpuinfo expected 2 CPUs, errno=%d:\n%s", errno, string(cpuInnerSmall))
 	}
 }
 

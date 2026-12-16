@@ -1,0 +1,75 @@
+{{- $ap := .Values.admissionPolicy | default dict }}
+{{- if $ap.enabled }}
+{{- $rawGroups := list "system:masters" }}
+{{- if and (hasKey $ap "exemptGroups") (not (kindIs "invalid" $ap.exemptGroups)) }}
+{{- $rawGroups = $ap.exemptGroups }}
+{{- end }}
+{{- $exemptGroups := list }}
+{{- range $rawGroups }}
+{{- $g := trim (toString .) }}
+{{- if ne $g "" }}
+{{- $exemptGroups = append $exemptGroups $g }}
+{{- end }}
+{{- end }}
+{{- $exemptSAs := list }}
+{{- range (default (list) $ap.exemptServiceAccounts) }}
+{{- $sa := trim (toString .) }}
+{{- if ne $sa "" }}
+{{- if hasPrefix "system:serviceaccount:" $sa }}
+{{- $exemptSAs = append $exemptSAs $sa }}
+{{- else }}
+{{- $exemptSAs = append $exemptSAs (printf "system:serviceaccount:%s" (replace "/" ":" $sa)) }}
+{{- end }}
+{{- end }}
+{{- end }}
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ .Release.Name }}-annotations
+  labels:
+    app.kubernetes.io/name: resview-nri
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+spec:
+  failurePolicy: {{ $ap.failurePolicy | default "Fail" }}
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["pods"]
+  validations:
+    - message: "Only exempt groups or service accounts may set or modify resview.nri.scclabs.dev/* Pod annotations."
+      expression: >-
+        request.userInfo.groups.exists(g, g in {{ toJson $exemptGroups }}) ||
+        request.userInfo.username in {{ toJson $exemptSAs }} ||
+        (request.operation == 'CREATE' && (
+          !has(object.metadata.annotations) ||
+          !object.metadata.annotations.exists(k, k.startsWith('resview.nri.scclabs.dev/'))
+        )) ||
+        (request.operation == 'UPDATE' && oldObject != null &&
+          (!has(object.metadata.annotations) || object.metadata.annotations.all(k,
+            !k.startsWith('resview.nri.scclabs.dev/') ||
+            (has(oldObject.metadata.annotations) && k in oldObject.metadata.annotations && object.metadata.annotations[k] == oldObject.metadata.annotations[k])
+          )) &&
+          (!has(oldObject.metadata.annotations) || oldObject.metadata.annotations.all(k,
+            !k.startsWith('resview.nri.scclabs.dev/') ||
+            (has(object.metadata.annotations) && k in object.metadata.annotations && oldObject.metadata.annotations[k] == object.metadata.annotations[k])
+          ))
+        )
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ .Release.Name }}-annotations
+  labels:
+    app.kubernetes.io/name: resview-nri
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+spec:
+  policyName: {{ .Release.Name }}-annotations
+  validationActions:
+    {{- toYaml (default (list "Deny") $ap.validationActions) | nindent 4 }}
+{{- end }}

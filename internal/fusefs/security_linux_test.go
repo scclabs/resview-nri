@@ -207,6 +207,9 @@ func TestSecurityHolderFDEscrow(t *testing.T) {
 	if !PingHolder(sockPath) {
 		t.Fatal("PingHolder returned false")
 	}
+	if HolderHasFD(sockPath) {
+		t.Fatal("HolderHasFD returned true before STORE")
+	}
 	if _, err := RequestFDFromHolder(sockPath); err == nil {
 		t.Fatal("expected error when no FD stored yet")
 	}
@@ -219,6 +222,9 @@ func TestSecurityHolderFDEscrow(t *testing.T) {
 
 	if err := StoreFDInHolder(sockPath, pipeFDs[0]); err != nil {
 		t.Fatalf("StoreFDInHolder: %v", err)
+	}
+	if !HolderHasFD(sockPath) {
+		t.Fatal("HolderHasFD returned false after STORE")
 	}
 	// Simulate --serve-fuse crashing and closing its own FD.
 	_ = unix.Close(pipeFDs[0])
@@ -239,6 +245,15 @@ func TestSecurityHolderFDEscrow(t *testing.T) {
 		t.Fatalf("read from reclaimed fd = (%q, %v), want (\"alive\", nil)", string(buf[:n]), err)
 	}
 
+	// Closing the write peer induces POLLHUP; validateFuseFD and HAS_FD/GET must reject it.
+	_ = unix.Close(pipeFDs[1])
+	if HolderHasFD(sockPath) {
+		t.Fatal("HolderHasFD returned true for POLLHUP fd")
+	}
+	if _, err := RequestFDFromHolder(sockPath); err == nil {
+		t.Fatal("RequestFDFromHolder succeeded for POLLHUP fd")
+	}
+
 	if err := ClearFDInHolder(sockPath); err != nil {
 		t.Fatalf("ClearFDInHolder: %v", err)
 	}
@@ -251,6 +266,20 @@ func TestSecurityHolderFDEscrow(t *testing.T) {
 	_ = ln.Close()
 	if err := <-done; err != nil {
 		t.Fatalf("serveHolderLoop: %v", err)
+	}
+
+	// Verify dedicated cgroup memory limits for resview-fused (256 MiB) and
+	// resview-fuse-holder (32 MiB).
+	fakeCg := t.TempDir()
+	moveToHostCgroup(fakeCg, "resview-fused")
+	moveToHostCgroupWithLimit(fakeCg, holderCgroupName, defaultHolderCgroupMemLowBytes, defaultHolderCgroupMemMaxBytes)
+	fusedMax, err := os.ReadFile(filepath.Join(fakeCg, "resview-fused", "memory.max"))
+	if err != nil || strings.TrimSpace(string(fusedMax)) != strconv.FormatInt(256*1024*1024, 10) {
+		t.Fatalf("resview-fused memory.max = %q err=%v, want 268435456", string(fusedMax), err)
+	}
+	holderMax, err := os.ReadFile(filepath.Join(fakeCg, "resview-fuse-holder", "memory.max"))
+	if err != nil || strings.TrimSpace(string(holderMax)) != strconv.FormatInt(32*1024*1024, 10) {
+		t.Fatalf("resview-fuse-holder memory.max = %q err=%v, want 33554432", string(holderMax), err)
 	}
 }
 
@@ -305,5 +334,40 @@ func TestSecurityLoadavgNSpidTranslation(t *testing.T) {
 	fields = strings.Fields(string(outFallback))
 	if len(fields) != 5 || fields[4] != "1" {
 		t.Fatalf("loadavg fallback = %q, want last_pid=1", string(outFallback))
+	}
+}
+
+func TestHolderFDStatusDetectsLegacyHolder(t *testing.T) {
+	dir := t.TempDir()
+	sockPath := filepath.Join(dir, "legacy-holder.sock")
+	ln, err := listenHandoff(sockPath)
+	if err != nil {
+		t.Fatalf("listenHandoff: %v", err)
+	}
+	defer func() { _ = ln.Close() }()
+
+	go func() {
+		for {
+			c, aErr := ln.Accept()
+			if aErr != nil {
+				return
+			}
+			buf := make([]byte, 32)
+			n, _ := c.Read(buf)
+			if strings.TrimSpace(string(buf[:n])) == "PING" {
+				_, _ = c.Write([]byte("PONG\n"))
+			}
+			// Simulate pre-v0.3.1 holder closing connection on unknown HAS_FD.
+			_ = c.Close()
+		}
+	}()
+
+	if !PingHolder(sockPath) {
+		t.Fatal("PingHolder returned false for legacy holder")
+	}
+	hasFD, supported, peerPID := HolderFDStatus(sockPath)
+	if hasFD || supported || peerPID != os.Getpid() {
+		t.Fatalf("HolderFDStatus(legacy) = (hasFD=%v, supported=%v, peerPID=%d), want (false, false, %d)",
+			hasFD, supported, peerPID, os.Getpid())
 	}
 }

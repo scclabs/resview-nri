@@ -57,6 +57,21 @@ func RequestShutdown(string) error {
 	return errFuseLinuxOnly
 }
 
+// RequestEscrow is Linux-only.
+func RequestEscrow(string) error {
+	return errFuseLinuxOnly
+}
+
+// IsFuseMountHealthy is Linux-only.
+func IsFuseMountHealthy(string) bool {
+	return false
+}
+
+// HolderHasFD is Linux-only.
+func HolderHasFD(string) bool {
+	return false
+}
+
 // CleanupRuntime is Linux-only.
 func CleanupRuntime(string, string, bool, func(string, ...any)) error {
 	return errFuseLinuxOnly

@@ -18,6 +18,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -28,6 +29,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -421,5 +423,89 @@ func TestInstallSelfTrustedDir(t *testing.T) {
 	}
 	if err := checkTrustedDir(filepath.Join(link, "bin")); err == nil {
 		t.Fatalf("expected symlinked ancestor to be rejected")
+	}
+}
+
+type fakeNRIStub struct {
+	startFn func(context.Context) error
+	done    chan struct{}
+	once    sync.Once
+}
+
+func (f *fakeNRIStub) Start(ctx context.Context) error { return f.startFn(ctx) }
+func (f *fakeNRIStub) Wait()                           { <-f.done }
+func (f *fakeNRIStub) Stop()                           { f.once.Do(func() { close(f.done) }) }
+
+func TestRunNRIReconnectLoopReadyFileSequencing(t *testing.T) {
+	dir := t.TempDir()
+	readyFile := filepath.Join(dir, "resview-nri.ready")
+	cfg := cliConfig{
+		readyFile:  readyFile,
+		pluginName: "resview-nri",
+		pluginIdx:  "05",
+		socketPath: filepath.Join(dir, "nri.sock"),
+	}
+	logger := newLogger("error", "text", io.Discard)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	startEntered := make(chan struct{})
+	allowStartFinish := make(chan struct{})
+	readyObserved := make(chan struct{})
+
+	attempt := 0
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		runNRIReconnectLoop(ctx, cfg, func(_ func()) (nriStub, error) {
+			attempt++
+			cur := attempt
+			st := &fakeNRIStub{done: make(chan struct{})}
+			st.startFn = func(_ context.Context) error {
+				if cur == 1 {
+					// First attempt fails (e.g. Configure/Synchronize error): readyFile must NOT exist.
+					if _, err := os.Stat(readyFile); err == nil {
+						t.Errorf("readyFile existed before Start succeeded")
+					}
+					return errors.New("synchronize failed")
+				}
+				close(startEntered)
+				<-allowStartFinish
+				return nil
+			}
+			if cur == 2 {
+				go func() {
+					// Wait until readyFile appears AFTER allowStartFinish is closed, then stop.
+					deadline := time.Now().Add(2 * time.Second)
+					for time.Now().Before(deadline) {
+						if _, err := os.Stat(readyFile); err == nil {
+							close(readyObserved)
+							cancel()
+							return
+						}
+						time.Sleep(5 * time.Millisecond)
+					}
+				}()
+			}
+			return st, nil
+		}, 10*time.Millisecond, logger)
+	}()
+
+	<-startEntered
+	// While Start (Configure + Synchronize) is still in flight, readyFile MUST NOT exist yet.
+	if _, err := os.Stat(readyFile); !os.IsNotExist(err) {
+		t.Fatalf("readyFile written prematurely while Start in progress: err=%v", err)
+	}
+	close(allowStartFinish)
+
+	select {
+	case <-readyObserved:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for readyFile after Start succeeded")
+	}
+	<-done
+	if _, err := os.Stat(readyFile); !os.IsNotExist(err) {
+		t.Fatalf("expected readyFile removed on shutdown, err=%v", err)
 	}
 }

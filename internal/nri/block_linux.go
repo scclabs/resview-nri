@@ -19,6 +19,7 @@ limitations under the License.
 package nri
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -196,23 +197,6 @@ func discoverBlockDevicesWithDeps(mounts []*api.Mount, devices []*api.LinuxDevic
 	return out
 }
 
-// isIgnoredMountDest reports runtime-managed mount destinations that are never
-// container data volumes.
-func isIgnoredMountDest(dest string) bool {
-	switch dest {
-	case "/", "/dev", "/dev/shm", "/proc", "/sys",
-		"/etc/hosts", "/etc/hostname", "/etc/resolv.conf",
-		"/dev/termination-log":
-		return true
-	}
-	for _, pfx := range []string{"/proc/", "/sys/", "/dev/", "/var/run/secrets/", "/run/secrets/"} {
-		if strings.HasPrefix(dest, pfx) {
-			return true
-		}
-	}
-	return false
-}
-
 var (
 	hostRootOnce  sync.Once
 	hostRootMajor uint32
@@ -237,11 +221,44 @@ func hostRootBlockDev() (uint32, uint32) {
 }
 
 func statHostPath(hostPath string, st *unix.Stat_t) error {
-	prefixed := filepath.Join("/proc/1/root", strings.TrimPrefix(filepath.Clean(hostPath), "/"))
-	if err := unix.Stat(prefixed, st); err == nil {
-		return nil
+	return statPathInRoot("/proc/1/root", hostPath, st)
+}
+
+// statPathInRoot stats hostPath strictly confined inside rootDir via
+// openat2(RESOLVE_IN_ROOT) so absolute symlinks on the host (e.g.
+// /var/lib/kubelet -> /data/kubelet) never escape /proc/1/root into the
+// DaemonSet container rootfs.
+func statPathInRoot(rootDir, hostPath string, st *unix.Stat_t) error {
+	relPath := strings.TrimLeft(filepath.Clean(hostPath), "/")
+	if relPath == "" {
+		relPath = "."
 	}
-	return unix.Stat(hostPath, st)
+	rootFD, err := unix.Open(rootDir, unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		if rootDir == "/proc/1/root" {
+			return unix.Stat(hostPath, st)
+		}
+		return err
+	}
+	defer func() { _ = unix.Close(rootFD) }()
+
+	fd, err := unix.Openat2(rootFD, relPath, &unix.OpenHow{
+		Flags:   unix.O_PATH | unix.O_CLOEXEC,
+		Resolve: unix.RESOLVE_IN_ROOT,
+	})
+	if err == nil {
+		fstatErr := unix.Fstat(fd, st)
+		_ = unix.Close(fd)
+		return fstatErr
+	}
+	if errors.Is(err, unix.ENOSYS) || errors.Is(err, unix.E2BIG) {
+		prefixed := filepath.Join(rootDir, relPath)
+		if statErr := unix.Stat(prefixed, st); statErr == nil || rootDir != "/proc/1/root" {
+			return statErr
+		}
+		return unix.Stat(hostPath, st)
+	}
+	return err
 }
 
 func hostSysDevBlock(major, minor uint32) string {
@@ -252,13 +269,35 @@ func hostSysDevBlock(major, minor uint32) string {
 	return fmt.Sprintf("/sys/dev/block/%d:%d", major, minor)
 }
 
+func resolveSysBlockDir(devDir string) string {
+	cur := devDir
+	inHostRoot := strings.HasPrefix(devDir, "/proc/1/root/")
+	for range 8 {
+		target, err := os.Readlink(cur)
+		if err != nil || target == "" {
+			break
+		}
+		if filepath.IsAbs(target) {
+			if inHostRoot && !strings.HasPrefix(target, "/proc/1/root/") {
+				cur = filepath.Join("/proc/1/root", strings.TrimPrefix(filepath.Clean(target), "/"))
+			} else {
+				cur = filepath.Clean(target)
+			}
+		} else {
+			cur = filepath.Join(filepath.Dir(cur), target)
+		}
+	}
+	return cur
+}
+
 func resolveWholeDiskWithSys(major, minor uint32, sysDevBlock func(uint32, uint32) string) (uint32, uint32, bool) {
 	devDir := sysDevBlock(major, minor)
 	if _, err := os.Stat(filepath.Join(devDir, "partition")); err != nil {
 		// Not a partition (whole block device such as rbd*, loop*, nvme0n1, dm-*).
 		return major, minor, false
 	}
-	raw, err := os.ReadFile(filepath.Join(devDir, "..", "dev"))
+	realDir := resolveSysBlockDir(devDir)
+	raw, err := os.ReadFile(filepath.Join(realDir, "..", "dev"))
 	if err != nil {
 		return major, minor, true
 	}

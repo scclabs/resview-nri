@@ -985,9 +985,9 @@ func (s *Server) memInputs(ctrCg, podCg, statsCg string, ownRec *ContainerRecord
 }
 
 func (s *Server) renderRoot(nodeID uint64, id *callerIdentity, sr *SlotRecord, exact bool, pid uint32, scratch *[8192]byte) ([]byte, int32) {
-	// rec carries pod-level facts (disks, start time, rounding) for every
-	// caller; ownRec is set only for the container's own registration, whose
-	// per-container overrides and scope must not leak to unregistered siblings.
+	// rec carries pod-level facts (disks, rounding) for every caller; ownRec
+	// is set only for the container's own registration, whose start time,
+	// per-container overrides, and scope must not leak to unregistered siblings.
 	var rec, ownRec *ContainerRecord
 	if sr != nil {
 		rec = &sr.Rec
@@ -1026,7 +1026,7 @@ func (s *Server) renderRoot(nodeID uint64, id *callerIdentity, sr *SlotRecord, e
 	case nodeStat, nodeUptime:
 		numCPUs := s.callerCPUs(id, rec, exact, scratch)
 		cpuStat := s.readCgroupCPUStat(statsCg, scratch)
-		startNS := cgroupStartTimeNS(ctrCg, rec)
+		startNS := cgroupStartTimeNS(ctrCg, ownRec)
 		uptimeSec := time.Since(time.Unix(0, startNS)).Seconds()
 		if nodeID == nodeStat {
 			procs := s.sampleProcCounts(statsCg, scratch)
@@ -1145,7 +1145,11 @@ func (s *Server) callerCPUs(id *callerIdentity, rec *ContainerRecord, exact bool
 	}
 	if rec != nil {
 		shared := ContainerRecord{CPURounding: rec.CPURounding, CPULimit: rec.CPULimit}
-		return s.effectiveCPUs(id.ctrCg, id.podCg, &shared, scratch)
+		cpus := s.effectiveCPUs(id.ctrCg, id.podCg, &shared, scratch)
+		if capCPUs := rec.VirtualCPUs(); capCPUs > 0 && cpus > capCPUs {
+			cpus = capCPUs
+		}
+		return cpus
 	}
 	return s.effectiveCPUs(id.ctrCg, id.podCg, nil, scratch)
 }

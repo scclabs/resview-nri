@@ -554,60 +554,95 @@ func runDaemon(
 	}
 
 	// Reconnect loop survives containerd/CRI-O restarts without exiting the DaemonSet.
+	runNRIReconnectLoop(ctx, cfg, func(onClose func()) (nriStub, error) {
+		return stub.New(p,
+			stub.WithPluginName(cfg.pluginName),
+			stub.WithPluginIdx(cfg.pluginIdx),
+			stub.WithSocketPath(cfg.socketPath),
+			stub.WithOnClose(onClose),
+		)
+	}, 2*time.Second, logger)
+	shutdownAll()
+	return 0
+}
+
+type nriStub interface {
+	Start(context.Context) error
+	Wait()
+	Stop()
+}
+
+func runNRIReconnectLoop(
+	ctx context.Context,
+	cfg cliConfig,
+	newStub func(onClose func()) (nriStub, error),
+	retryDelay time.Duration,
+	logger *slog.Logger,
+) {
 	for {
 		_ = os.Remove(cfg.readyFile)
 		closed := make(chan struct{})
 		var closeOnce sync.Once
-		s, err := stub.New(p,
-			stub.WithPluginName(cfg.pluginName),
-			stub.WithPluginIdx(cfg.pluginIdx),
-			stub.WithSocketPath(cfg.socketPath),
-			stub.WithOnClose(func() {
-				logger.Warn("NRI connection closed; will reconnect")
-				closeOnce.Do(func() { close(closed) })
-			}),
-		)
+		s, err := newStub(func() {
+			logger.Warn("NRI connection closed; will reconnect")
+			closeOnce.Do(func() { close(closed) })
+		})
 		if err != nil {
 			logger.Warn("failed to create NRI stub", "socket", cfg.socketPath, "err", err)
-			if !sleepOrDone(ctx, 2*time.Second) {
-				shutdownAll()
-				return 0
+			if !sleepOrDone(ctx, retryDelay) {
+				return
 			}
 			continue
 		}
 
-		runErr := make(chan error, 1)
-		go func() {
-			runErr <- s.Run(ctx)
-		}()
+		// Start registers the plugin and runs Configure + Synchronize synchronously;
+		// only mark --ready-file ready after both succeed.
+		if err := s.Start(ctx); err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			logger.Warn("failed to start NRI plugin; will retry", "socket", cfg.socketPath, "err", err)
+			if !sleepOrDone(ctx, retryDelay) {
+				return
+			}
+			continue
+		}
 
 		if err := os.WriteFile(cfg.readyFile, []byte(version+"\n"), 0o644); err != nil {
 			logger.Warn("could not write ready file", "path", cfg.readyFile, "err", err)
 		}
 		logger.Info("registered NRI plugin", "idx", cfg.pluginIdx, "name", cfg.pluginName, "socket", cfg.socketPath)
 
+		waitDone := make(chan struct{})
+		go func() {
+			s.Wait()
+			close(waitDone)
+		}()
+
 		select {
 		case <-ctx.Done():
 			s.Stop()
-			shutdownAll()
-			return 0
-		case err := <-runErr:
+			<-waitDone
+			_ = os.Remove(cfg.readyFile)
+			return
+		case <-waitDone:
 			if ctx.Err() != nil {
-				shutdownAll()
-				return 0
-			}
-			logger.Warn("NRI stub exited; reconnecting", "err", err)
-		case <-closed:
-			if ctx.Err() != nil {
-				shutdownAll()
-				return 0
+				_ = os.Remove(cfg.readyFile)
+				return
 			}
 			s.Stop()
+			logger.Warn("NRI stub exited; reconnecting")
+		case <-closed:
+			s.Stop()
+			<-waitDone
+			if ctx.Err() != nil {
+				_ = os.Remove(cfg.readyFile)
+				return
+			}
 		}
 		_ = os.Remove(cfg.readyFile)
-		if !sleepOrDone(ctx, 2*time.Second) {
-			shutdownAll()
-			return 0
+		if !sleepOrDone(ctx, retryDelay) {
+			return
 		}
 	}
 }
@@ -623,7 +658,8 @@ func runFuseWatchdog(
 	ticker := time.NewTicker(defaultFuseWatchdogTick)
 	defer ticker.Stop()
 	handoffSock := filepath.Join(runtimeRoot, "handoff.sock")
-	meminfoPath := filepath.Join(runtimeRoot, "fuse", "meminfo")
+	holderSock := filepath.Join(runtimeRoot, fusefs.HolderSockName)
+	fuseDir := filepath.Join(runtimeRoot, "fuse")
 
 	for {
 		select {
@@ -631,17 +667,22 @@ func runFuseWatchdog(
 			return
 		case <-ticker.C:
 			st, statusErr := fusefs.QueryStatus(handoffSock)
-			_, statErr := os.Stat(meminfoPath)
-			if statusErr == nil && fusefs.StatusMatchesConfig(st, version, fuseOpts) && statErr == nil {
-				continue
+			var mountOK, holderOK bool
+			if statusErr == nil && fusefs.StatusMatchesConfig(st, version, fuseOpts) {
+				mountOK = fusefs.IsFuseMountHealthy(fuseDir)
+				holderOK = fusefs.HolderHasFD(holderSock)
+				if mountOK && holderOK {
+					continue
+				}
 			}
 			var runningVer string
 			if st != nil {
 				runningVer = st.Version
 			}
-			logger.Warn("FUSE watchdog detected unhealthy or out-of-sync server; healing",
-				"alive", statusErr == nil, "runningVersion", runningVer, "expectedVersion", version,
-				"statusErr", statusErr, "statErr", statErr)
+			logger.Warn("FUSE watchdog detected unhealthy or out-of-sync server or holder; healing",
+				"alive", statusErr == nil, "mountHealthy", mountOK, "holderHasFD", holderOK,
+				"runningVersion", runningVer, "expectedVersion", version,
+				"statusErr", statusErr)
 			fuseMu.Lock()
 			//nolint:staticcheck // non-Linux stub always returns an error
 			err := fusefs.EnsureFuseDaemon(hostBin, runtimeRoot, version, fuseOpts, logf)
